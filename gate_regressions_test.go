@@ -503,11 +503,240 @@ func TestHeaderAndPartParityEdgeCases(t *testing.T) {
 		t.Fatalf("01 Jan 69 year = %v, want 2069", d69.DateTime())
 	}
 
-	// 6. SanitizeFilename guards Windows reserved names and invalid chars.
-	if got := mailmime.SanitizeFilename("CON.txt"); got != "_CON.txt" {
-		t.Fatalf("SanitizeFilename(CON.txt) = %q, want _CON.txt", got)
+	// 6. SanitizeFilename guards Windows reserved names (including superscript COM/LPT) and invalid chars.
+	for _, reserved := range []string{"CON.txt", "nul", "COM1.pdf", "COM¹.txt", "COM².pdf", "LPT³.doc"} {
+		got := mailmime.SanitizeFilename(reserved)
+		if !strings.HasPrefix(got, "_") {
+			t.Fatalf("SanitizeFilename(%q) = %q, want '_' prefix", reserved, got)
+		}
 	}
 	if got := mailmime.SanitizeFilename(`a<b>c"d|e?f*g.txt`); strings.ContainsAny(got, `<>:"|?*`) {
 		t.Fatalf("SanitizeFilename left Windows-invalid chars: %q", got)
+	}
+}
+
+type zeroReadThenMoreReader struct {
+	prefix  []byte
+	suffix  []byte
+	sentPre bool
+	zeroCnt int
+	sentSuf bool
+}
+
+func (r *zeroReadThenMoreReader) Read(p []byte) (int, error) {
+	if !r.sentPre {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		if len(r.prefix) == 0 {
+			r.sentPre = true
+		}
+		return n, nil
+	}
+	if r.zeroCnt < 3 {
+		r.zeroCnt++
+		return 0, nil
+	}
+	if !r.sentSuf {
+		n := copy(p, r.suffix)
+		r.suffix = r.suffix[n:]
+		if len(r.suffix) == 0 {
+			r.sentSuf = true
+		}
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func TestRecheckRegressions(t *testing.T) {
+	// 1. Direct Parser.Parse(io.Reader) with trailing backslash.
+	if _, err := mailmime.NewParser().Parse(strings.NewReader("MIME-Version: 1.0\r\nContent-Type: text/plain; foo=bar\\\r\n\r\nhi")); err != nil {
+		t.Fatalf("Parser.Parse trailing backslash: %v", err)
+	}
+
+	// 2. Nested multipart/alternative as LAST child with outer closing boundary at EOF.
+	rawLastNested := strings.Join([]string{
+		`MIME-Version: 1.0`,
+		`Subject: Original`,
+		`Content-Type: multipart/mixed; boundary="outer"`,
+		``,
+		`--outer`,
+		`Content-Type: application/octet-stream`,
+		`Content-Disposition: attachment; filename="a.bin"`,
+		`Content-Transfer-Encoding: base64`,
+		``,
+		`aGVsbG8=`,
+		`--outer`,
+		`Content-Type: multipart/alternative; boundary="inner"`,
+		``,
+		`--inner`,
+		`Content-Type: text/plain`,
+		``,
+		`plain`,
+		`--inner`,
+		`Content-Type: text/html`,
+		``,
+		`<p>html</p>`,
+		`--inner--`,
+		`--outer--`,
+	}, "\r\n")
+	msgLast, err := mailmime.ParseString(rawLastNested)
+	if err != nil {
+		t.Fatalf("ParseString rawLastNested: %v", err)
+	}
+	nestedBytes, err := msgLast.Child(1, nil).Bytes()
+	if err != nil {
+		t.Fatalf("Child(1).Bytes: %v", err)
+	}
+	if bytes.Contains(nestedBytes, []byte("--outer--")) {
+		t.Fatalf("last nested child leaked outer closing boundary:\n%q", string(nestedBytes))
+	}
+	msgLast.SetRawHeader("Subject", "Edited")
+	outLast, err := msgLast.Bytes()
+	if err != nil {
+		t.Fatalf("msgLast.Bytes: %v", err)
+	}
+	reparsedLast, err := mailmime.ParseBytes(outLast)
+	if err != nil {
+		t.Fatalf("reparse msgLast: %v", err)
+	}
+	if reparsedLast.ChildCount(nil) != 2 {
+		t.Fatalf("reparsedLast.ChildCount = %d, want 2", reparsedLast.ChildCount(nil))
+	}
+
+	// 3. Inline "xx--b" does not trigger false collision, and quoted "; boundary=" is untouched on real collision.
+	rawQuotedCT := strings.Join([]string{
+		`MIME-Version: 1.0`,
+		`Subject: Old`,
+		`Content-Type: multipart/mixed; name="a; boundary=fake"; boundary="b"`,
+		``,
+		`--b`,
+		`Content-Type: text/plain`,
+		``,
+		`xx--b inline`,
+		`--b--`,
+		``,
+	}, "\r\n")
+	msgQ, err := mailmime.ParseString(rawQuotedCT)
+	if err != nil {
+		t.Fatalf("ParseString rawQuotedCT: %v", err)
+	}
+	msgQ.SetRawHeader("Subject", "New")
+	outQ, err := msgQ.Bytes()
+	if err != nil {
+		t.Fatalf("msgQ.Bytes: %v", err)
+	}
+	reparsedQ, err := mailmime.ParseBytes(outQ)
+	if err != nil {
+		t.Fatalf("reparse msgQ: %v", err)
+	}
+	if reparsedQ.ChildCount(nil) != 1 {
+		t.Fatalf("reparsedQ.ChildCount = %d, want 1\nwire:\n%s", reparsedQ.ChildCount(nil), string(outQ))
+	}
+	// Now force a REAL start-of-line boundary collision alongside quoted "; boundary=fake".
+	msgQ.Child(0, nil).SetContentString("line1\r\n--b\r\nline2")
+	outQ2, err := msgQ.Bytes()
+	if err != nil {
+		t.Fatalf("msgQ real collision Bytes: %v", err)
+	}
+	reparsedQ2, err := mailmime.ParseBytes(outQ2)
+	if err != nil {
+		t.Fatalf("reparse msgQ2: %v", err)
+	}
+	if reparsedQ2.ChildCount(nil) != 1 {
+		t.Fatalf("reparsedQ2.ChildCount = %d, want 1\nwire:\n%s", reparsedQ2.ChildCount(nil), string(outQ2))
+	}
+	if gotName := reparsedQ2.HeaderParameter("Content-Type", "name"); gotName != "a; boundary=fake" {
+		t.Fatalf("quoted name param corrupted: %q", gotName)
+	}
+
+	// 4. Invalid subtype chars and missing boundary terminate cleanly with valid delimiters.
+	badMP := mailmime.NewMessage()
+	badMP.SetRawHeader("MIME-Version", "1.0")
+	badMP.SetRawHeader("Content-Type", "multipart/éx")
+	child := mailmime.NewPart()
+	child.SetRawHeader("Content-Type", "text/plain")
+	child.SetContentString("hello")
+	badMP.AddChild(child)
+	badWire, err := badMP.Bytes()
+	if err != nil {
+		t.Fatalf("badMP.Bytes: %v", err)
+	}
+	reparsedBad, err := mailmime.ParseBytes(badWire)
+	if err != nil {
+		t.Fatalf("reparse badMP: %v", err)
+	}
+	if reparsedBad.ChildCount(nil) != 1 {
+		t.Fatalf("reparsedBad.ChildCount = %d, want 1\nwire:\n%s", reparsedBad.ChildCount(nil), string(badWire))
+	}
+
+	// 5. Structural move on MIME message without Content-Type/CTE preserves "a=41b" verbatim (not QP-decoded to "aAb").
+	msgQP, err := mailmime.ParseString("MIME-Version: 1.0\r\nSubject: Plain\r\n\r\na=41b")
+	if err != nil {
+		t.Fatalf("ParseString msgQP: %v", err)
+	}
+	msgQP.AddAttachmentPart([]byte("att"), "application/octet-stream", mailmime.AttachmentOptions{Filename: "x.bin"})
+	wireQP, err := msgQP.Bytes()
+	if err != nil {
+		t.Fatalf("msgQP.Bytes: %v", err)
+	}
+	reparsedQP, err := mailmime.ParseBytes(wireQP)
+	if err != nil {
+		t.Fatalf("reparse msgQP: %v", err)
+	}
+	if got, err := reparsedQP.TextContent(); err != nil || got != "a=41b" {
+		t.Fatalf("moved body = (%q, %v), want a=41b", got, err)
+	}
+
+	// 6. Legal (0, nil) reads at the exact limit still detect oversized input/content.
+	pLim := mailmime.NewParser(mailmime.WithMaxInputBytes(10), mailmime.WithMaxDecodedBytes(5))
+	zrIn := &zeroReadThenMoreReader{prefix: []byte("0123456789"), suffix: []byte("X")}
+	if _, err := pLim.Parse(zrIn); !errors.Is(err, mailmime.ErrInputTooLarge) {
+		t.Fatalf("Parse with (0,nil) probe err = %v, want ErrInputTooLarge", err)
+	}
+	mLim, err := pLim.ParseString("A: b\r\n\r\nok")
+	if err != nil {
+		t.Fatalf("ParseString mLim: %v", err)
+	}
+	zrContent := &zeroReadThenMoreReader{prefix: []byte("12345"), suffix: []byte("6")}
+	if err := mLim.SetContentReader(zrContent); !errors.Is(err, mailmime.ErrDecodedSizeLimit) {
+		t.Fatalf("SetContentReader with (0,nil) probe err = %v, want ErrDecodedSizeLimit", err)
+	}
+	if got, err := mLim.TextContent(); err != nil || got != "ok" {
+		t.Fatalf("SetContentReader error mutated existing body: (%q, %v)", got, err)
+	}
+
+	// 7. ValidateForForwarding catches physical line truncation and uncached lazy token limits;
+	// ExactHeader rejects Unicode case-folding ('ſ').
+	pLine := mailmime.NewParser(mailmime.WithMaxHeaderLineBytes(20))
+	truncMsg, err := pLine.ParseString("Subject: " + strings.Repeat("a", 40) + "\r\n\r\nhi")
+	if err != nil {
+		t.Fatalf("ParseString truncMsg: %v", err)
+	}
+	if err := truncMsg.ValidateForForwarding(); !errors.Is(err, mailmime.ErrIncompleteParse) {
+		t.Fatalf("ValidateForForwarding on truncated line = %v, want ErrIncompleteParse", err)
+	}
+	pTok := mailmime.NewParser(mailmime.WithMaxHeaderTokenCount(2))
+	lazyTokMsg, err := pTok.ParseString("Subject: one two three\r\n\r\nhi")
+	if err != nil {
+		t.Fatalf("ParseString lazyTokMsg: %v", err)
+	}
+	// Do NOT call lazyTokMsg.Subject() first; ValidateForForwarding must evaluate lazy headers.
+	if err := lazyTokMsg.ValidateForForwarding(); !errors.Is(err, mailmime.ErrIncompleteParse) {
+		t.Fatalf("ValidateForForwarding on uncached token overflow = %v, want ErrIncompleteParse", err)
+	}
+	uniMsg, err := mailmime.ParseString("\u017fubject: hello\r\n\r\nhi")
+	if err != nil {
+		t.Fatalf("ParseString uniMsg: %v", err)
+	}
+	if uniMsg.ExactHeader("Subject") != nil {
+		t.Fatal("ExactHeader matched Unicode-folded long-s header")
+	}
+
+	// 8. BytesBounded stops before allocating oversized multipart output.
+	bigMP := mailmime.NewMessage()
+	bigMP.SetTextPart(strings.Repeat("a", 500), "utf-8")
+	bigMP.SetHTMLPart(strings.Repeat("b", 500), "utf-8")
+	if _, err := bigMP.BytesBounded(128); !errors.Is(err, mailmime.ErrDecodedSizeLimit) {
+		t.Fatalf("BytesBounded(128) err = %v, want ErrDecodedSizeLimit", err)
 	}
 }

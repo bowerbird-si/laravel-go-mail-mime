@@ -44,18 +44,9 @@ func (p *Parser) Parse(r io.Reader) (*Message, error) {
 	if maxIn <= 0 {
 		maxIn = DefaultMaxInputBytes
 	}
-	lr := io.LimitReader(r, maxIn)
-	raw, err := io.ReadAll(lr)
+	raw, err := readAllBoundedWithErr(r, maxIn, ErrInputTooLarge)
 	if err != nil {
 		return nil, err
-	}
-	var extra [1]byte
-	n, readErr := r.Read(extra[:])
-	if n > 0 {
-		return nil, ErrInputTooLarge
-	}
-	if readErr != nil && readErr != io.EOF {
-		return nil, readErr
 	}
 	return p.ParseBytes(raw)
 }
@@ -250,6 +241,9 @@ func (s *parseState) parseHeaders(part *Part) {
 			flush(offset)
 			break
 		}
+		if consumed > lineCap {
+			part.headerLineTruncated = true
+		}
 		s.budget.consumeBytes(consumed)
 
 		trimmedBytes := bytes.TrimRight(lineBytes, "\r\n")
@@ -433,6 +427,7 @@ afterContent:
 				contentStart: s.pos,
 				depth:        n.depth + 1,
 			}
+			matchedParent := false
 			for s.pos < len(s.data) {
 				endPos := s.pos - s.lastLineEndLen
 				line, ok := s.readBoundaryLine()
@@ -441,11 +436,14 @@ afterContent:
 				}
 				if strings.HasPrefix(line, "--") && s.matchBoundary(epilogue, line) {
 					s.setPartEnd(n, endPos)
+					matchedParent = true
 					break
 				}
 			}
 			if s.pos >= len(s.data) {
-				s.setPartEnd(n, s.pos)
+				if !matchedParent {
+					s.setPartEnd(n, s.pos)
+				}
 				s.setEof(n)
 			}
 			break

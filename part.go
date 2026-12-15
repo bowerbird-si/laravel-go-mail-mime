@@ -40,8 +40,9 @@ type Part struct {
 	errs    errorBag
 
 	// Raw message slice backing this part when unmodified.
-	rawPartBytes []byte
-	modified     bool
+	rawPartBytes        []byte
+	modified            bool
+	headerLineTruncated bool
 
 	// Content backing: either raw bytes from the original stream (needs transfer-encoding decode),
 	// re-encoded binary bytes (reencodeOnly = true, already transfer-decoded in part's charset),
@@ -703,6 +704,30 @@ func (p *Part) parseEntry(i int) Header {
 	return p.headers[i].parsed
 }
 
+// asciiEqualFold reports whether a and b are equal under strict ASCII
+// case-folding (A-Z <-> a-z only; no Unicode case-folding such as 'ſ' or 'K').
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 // ExactHeaders returns all parsed headers whose wire field name matches name
 // using exact ASCII case-insensitive comparison (without stripping punctuation
 // such as hyphens or underscores).
@@ -712,7 +737,7 @@ func (p *Part) ExactHeaders(name string) []Header {
 	}
 	var out []Header
 	for i := range p.headers {
-		if strings.EqualFold(p.headers[i].name, name) {
+		if asciiEqualFold(p.headers[i].name, name) {
 			out = append(out, p.parseEntry(i))
 		}
 	}
@@ -726,7 +751,7 @@ func (p *Part) ExactHeader(name string) Header {
 		return nil
 	}
 	for i := range p.headers {
-		if strings.EqualFold(p.headers[i].name, name) {
+		if asciiEqualFold(p.headers[i].name, name) {
 			return p.parseEntry(i)
 		}
 	}
@@ -734,12 +759,20 @@ func (p *Part) ExactHeader(name string) Header {
 }
 
 // IsIncomplete reports whether this part or any descendant hit a resource limit
-// during parsing (depth, part count, header count, header size, or header
-// tokens). Untouched raw wire bytes of an incomplete message may contain
-// unparsed headers or parts.
+// during parsing (depth, part count, header count, header size, physical header
+// line length truncation, or header tokens). Pending lazy headers are evaluated
+// before certifying completeness. Untouched raw wire bytes of an incomplete
+// message may contain unparsed headers or parts.
 func (p *Part) IsIncomplete() bool {
 	if p == nil {
 		return false
+	}
+	for _, part := range p.AllParts(nil) {
+		if part.headerLineTruncated {
+			return true
+		}
+		// Evaluate lazy headers so token-limit errors are never missed.
+		_ = part.AllHeaders()
 	}
 	for _, pe := range p.AllErrors(LevelError) {
 		switch pe.Err {
@@ -775,8 +808,9 @@ func (p *Part) HasAmbiguousStructuralHeaders() bool {
 			if !ok {
 				continue
 			}
-			// Reject punctuation-mangled structural names such as Content_Type or Content--Type.
-			if !strings.EqualFold(e.name, canonical) {
+			// Reject punctuation-mangled structural names such as Content_Type or Content--Type
+			// using strict ASCII case comparison.
+			if !asciiEqualFold(e.name, canonical) {
 				return true
 			}
 			seen[e.norm]++

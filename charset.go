@@ -565,6 +565,10 @@ func transformBounded(r io.Reader, t transform.Transformer, maxBytes int64) ([]b
 }
 
 func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	return readAllBoundedWithErr(r, maxBytes, ErrDecodedSizeLimit)
+}
+
+func readAllBoundedWithErr(r io.Reader, maxBytes int64, limitErr error) ([]byte, error) {
 	if maxBytes <= 0 {
 		return io.ReadAll(r)
 	}
@@ -573,13 +577,24 @@ func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var extra [1]byte
-	n, readErr := r.Read(extra[:])
-	if n > 0 {
-		return nil, ErrDecodedSizeLimit
-	}
-	if readErr != nil && readErr != io.EOF {
-		return nil, readErr
+	// Probe for an excess byte only when the reader actually produced maxBytes.
+	// Retry legal (0, nil) reads per the io.Reader contract.
+	if int64(len(data)) == maxBytes {
+		var extra [1]byte
+		const maxZeroReads = 100
+		for retries := 0; retries < maxZeroReads; retries++ {
+			n, readErr := r.Read(extra[:])
+			if n > 0 {
+				return nil, limitErr
+			}
+			if readErr == io.EOF {
+				return data, nil
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
+		}
+		return nil, io.ErrNoProgress
 	}
 	return data, nil
 }

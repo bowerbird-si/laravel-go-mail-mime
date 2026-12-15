@@ -373,17 +373,22 @@ func (m *Message) SetSignature(body string) *Message {
 // ---------------------------------------------------------------------------
 
 func generateUniqueBoundary(mimeType string) string {
-	prefix := ""
+	var prefix strings.Builder
 	lower := strings.ToLower(mimeType)
 	if strings.HasPrefix(lower, "multipart/") {
 		sub := lower[len("multipart/"):]
-		if len(sub) > 3 {
-			sub = sub[:3]
+		for i := 0; i < len(sub) && prefix.Len() < 3; i++ {
+			c := sub[i]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				if c >= 'a' && c <= 'z' {
+					c -= 'a' - 'A'
+				}
+				prefix.WriteByte(c)
+			}
 		}
-		prefix = strings.ToUpper(sub)
 	}
-	if prefix != "" {
-		return "----=MMP-" + prefix + "-" + randomHex(16)
+	if prefix.Len() > 0 {
+		return "----=MMP-" + prefix.String() + "-" + randomHex(16)
 	}
 	return "----=MMP-" + randomHex(16)
 }
@@ -445,7 +450,7 @@ func removeContentHeadersAndContent(p *Part) {
 
 func copyContentHeadersAndContent(from, to *Part, move bool) {
 	copyHeader(from, to, HeaderContentType, "text/plain; charset=utf-8")
-	if from.Header(HeaderContentType) == nil {
+	if from.Header(HeaderContentType) == nil && from.ignoreTransferEncoding {
 		copyHeader(from, to, HeaderContentTransferEncoding, "quoted-printable")
 	} else {
 		copyHeader(from, to, HeaderContentTransferEncoding, "")

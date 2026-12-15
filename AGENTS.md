@@ -1,6 +1,6 @@
 # laravel-go-mail-mime
 
-Streaming MIME email parser and message editor.
+MIME email parser and message editor.
 
 This package follows the bowerbird-si [package standards](https://github.com/bowerbird-si/package-kit/blob/9f341458eac10a9f8cda5a7d7efe4f4950c8a3a0/STANDARDS.md)
 at the kit commit pinned in `kit.toml`. The skills in `.agents/skills/` teach the workflows; read the

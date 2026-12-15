@@ -170,16 +170,11 @@ func StorePartOn(ctx context.Context, disk *storage.Disk, part *mailmime.Part, d
 	var data []byte
 	var err error
 	if part.IsMultiPart() || (!part.HasContent() && part.ChildCount(nil) > 0) {
-		data, err = part.Bytes()
-		if err == nil {
-			maxBytes := part.Limits().MaxDecodedBytes
-			if maxBytes <= 0 {
-				maxBytes = mailmime.DefaultMaxDecodedBytes
-			}
-			if int64(len(data)) > maxBytes {
-				return 0, mailmime.ErrDecodedSizeLimit
-			}
+		maxBytes := part.Limits().MaxDecodedBytes
+		if maxBytes <= 0 {
+			maxBytes = mailmime.DefaultMaxDecodedBytes
 		}
+		data, err = part.BytesBounded(maxBytes)
 	} else {
 		data, err = part.BinaryContent()
 	}
@@ -288,7 +283,11 @@ func StoreAttachmentsOn(ctx context.Context, disk *storage.Disk, msg *mailmime.M
 		}
 		var data []byte
 		if att.IsMultiPart() || (!att.HasContent() && att.ChildCount(nil) > 0) {
-			data, err = att.Bytes()
+			remaining := maxTotal - totalBytes
+			if remaining < 0 {
+				return stored, mailmime.ErrDecodedSizeLimit
+			}
+			data, err = att.BytesBounded(remaining)
 		} else {
 			data, err = att.BinaryContent()
 		}

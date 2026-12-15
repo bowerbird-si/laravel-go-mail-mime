@@ -5,9 +5,9 @@ package mailmime
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"strings"
 )
 
@@ -30,6 +30,38 @@ func (p *Part) Bytes() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// BytesBounded serializes this part into a byte slice while enforcing maxBytes
+// during serialization (including child buffers), returning
+// [ErrDecodedSizeLimit] as soon as output would exceed maxBytes.
+func (p *Part) BytesBounded(maxBytes int64) ([]byte, error) {
+	if p == nil {
+		return nil, nil
+	}
+	if maxBytes <= 0 {
+		return p.Bytes()
+	}
+	var buf bytes.Buffer
+	bw := &boundedBytesWriter{buf: &buf, remaining: maxBytes}
+	if _, err := p.writeToBounded(bw, &bw.remaining); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+type boundedBytesWriter struct {
+	buf       *bytes.Buffer
+	remaining int64
+}
+
+func (w *boundedBytesWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.remaining {
+		return 0, ErrDecodedSizeLimit
+	}
+	n, err := w.buf.Write(p)
+	w.remaining -= int64(n)
+	return n, err
+}
+
 // String serializes this part to a string (PHP equivalent: IMessagePart::__toString).
 func (p *Part) String() string {
 	b, err := p.Bytes()
@@ -42,10 +74,17 @@ func (p *Part) String() string {
 // WriteTo writes the serialized representation of this part to w, implementing
 // [io.WriterTo].
 func (p *Part) WriteTo(w io.Writer) (int64, error) {
+	return p.writeToBounded(w, nil)
+}
+
+func (p *Part) writeToBounded(w io.Writer, budget *int64) (int64, error) {
 	if p == nil {
 		return 0, nil
 	}
 	if !p.modified && p.rawPartBytes != nil {
+		if budget != nil && int64(len(p.rawPartBytes)) > *budget {
+			return 0, ErrDecodedSizeLimit
+		}
 		n, err := w.Write(p.rawPartBytes)
 		return int64(n), err
 	}
@@ -87,6 +126,9 @@ func (p *Part) WriteTo(w io.Writer) (int64, error) {
 		if err != nil {
 			return total, err
 		}
+		if budget != nil && int64(len(encoded)) > *budget {
+			return total, ErrDecodedSizeLimit
+		}
 	}
 
 	// Prepare children and verify multipart boundary validity and non-collision.
@@ -96,22 +138,45 @@ func (p *Part) WriteTo(w io.Writer) (int64, error) {
 	if len(p.children) > 0 {
 		boundary = p.HeaderParameter(HeaderContentType, "boundary")
 		effectiveBoundary = boundary
-		if boundary != "" {
+		needsBoundary := boundary != "" || p.IsMultiPart()
+		if needsBoundary {
 			childBlobs = make([][]byte, len(p.children))
+			var childBudget int64
+			if budget != nil {
+				childBudget = *budget - int64(len(encoded))
+				if childBudget < 0 {
+					return total, ErrDecodedSizeLimit
+				}
+			}
 			for i, ch := range p.children {
-				blob, err := ch.Bytes()
+				var blob []byte
+				var err error
+				if budget != nil {
+					blob, err = ch.BytesBounded(childBudget)
+					if err == nil {
+						childBudget -= int64(len(blob))
+					}
+				} else {
+					blob, err = ch.Bytes()
+				}
 				if err != nil {
 					return total, err
 				}
 				childBlobs[i] = blob
 			}
 			if !isValidMimeBoundary(effectiveBoundary) || boundaryCollides(effectiveBoundary, encoded, childBlobs) {
-				for {
+				const maxBoundaryAttempts = 64
+				found := false
+				for attempt := 0; attempt < maxBoundaryAttempts; attempt++ {
 					cand := generateUniqueBoundary(p.ContentType())
 					if isValidMimeBoundary(cand) && !boundaryCollides(cand, encoded, childBlobs) {
 						effectiveBoundary = cand
+						found = true
 						break
 					}
+				}
+				if !found {
+					return total, fmt.Errorf("%w: unable to generate collision-free MIME boundary", ErrInvalidHeader)
 				}
 			}
 		}
@@ -140,7 +205,7 @@ func (p *Part) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 
-	// 3. Children (with MIME boundaries if a boundary parameter is declared).
+	// 3. Children (with MIME boundaries if a multipart boundary is active).
 	if len(p.children) > 0 {
 		if effectiveBoundary == "" {
 			prevEndsWithLF := !p.hasContent || (len(encoded) > 0 && encoded[len(encoded)-1] == '\n')
@@ -150,11 +215,16 @@ func (p *Part) WriteTo(w io.Writer) (int64, error) {
 						return total, err
 					}
 				}
-				var childBuf bytes.Buffer
-				if _, err := ch.WriteTo(&childBuf); err != nil {
+				var cb []byte
+				var err error
+				if budget != nil {
+					cb, err = ch.BytesBounded(*budget)
+				} else {
+					cb, err = ch.Bytes()
+				}
+				if err != nil {
 					return total, err
 				}
-				cb := childBuf.Bytes()
 				if err := write(cb); err != nil {
 					return total, err
 				}
@@ -208,26 +278,97 @@ func isValidMimeBoundary(b string) bool {
 	return true
 }
 
+// hasBoundaryLine reports whether blob contains a line beginning with marker
+// ("--" + boundary) at byte 0 or immediately after a CR/LF line break, per
+// RFC 2046 section 5.1.1.
+func hasBoundaryLine(blob, marker []byte) bool {
+	for off := 0; off < len(blob); {
+		idx := bytes.Index(blob[off:], marker)
+		if idx < 0 {
+			return false
+		}
+		abs := off + idx
+		if abs == 0 || blob[abs-1] == '\n' || blob[abs-1] == '\r' {
+			return true
+		}
+		off = abs + 1
+	}
+	return false
+}
+
 func boundaryCollides(boundary string, preamble []byte, children [][]byte) bool {
 	marker := []byte("--" + boundary)
-	if len(preamble) > 0 && bytes.Contains(preamble, marker) {
+	if len(preamble) > 0 && hasBoundaryLine(preamble, marker) {
 		return true
 	}
 	for _, ch := range children {
-		if bytes.Contains(ch, marker) {
+		if hasBoundaryLine(ch, marker) {
 			return true
 		}
 	}
 	return false
 }
 
-var reBoundaryParam = regexp.MustCompile(`(?i)(;\s*boundary\s*=\s*)(?:"[^"]*"|[^;\s]+)`)
-
+// replaceBoundaryInContentType replaces every top-level (unquoted, uncommented)
+// boundary parameter in a Content-Type header value with a single quoted
+// boundary parameter, without touching `; boundary=` inside quoted strings or
+// comments.
 func replaceBoundaryInContentType(raw, newBoundary string) string {
-	if reBoundaryParam.MatchString(raw) {
-		return reBoundaryParam.ReplaceAllString(raw, `${1}"`+newBoundary+`"`)
+	// Split raw into top-level ';' segments respecting quotes and comments.
+	var segments []string
+	start := 0
+	inQuote := false
+	commentDepth := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '\\' && (inQuote || commentDepth > 0) && i+1 < len(raw) {
+			i++
+			continue
+		}
+		if commentDepth == 0 && c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote {
+			if c == '(' {
+				commentDepth++
+				continue
+			}
+			if c == ')' && commentDepth > 0 {
+				commentDepth--
+				continue
+			}
+			if commentDepth == 0 && c == ';' {
+				segments = append(segments, raw[start:i])
+				start = i + 1
+			}
+		}
 	}
-	return raw + ";\r\n\tboundary=\"" + newBoundary + "\""
+	segments = append(segments, raw[start:])
+
+	var kept []string
+	replaced := false
+	for idx, seg := range segments {
+		if idx == 0 {
+			kept = append(kept, seg)
+			continue
+		}
+		if eq := strings.IndexByte(seg, '='); eq >= 0 {
+			pname := strings.TrimSpace(seg[:eq])
+			if asciiEqualFold(pname, "boundary") {
+				if !replaced {
+					kept = append(kept, ` boundary="`+newBoundary+`"`)
+					replaced = true
+				}
+				continue
+			}
+		}
+		kept = append(kept, seg)
+	}
+	if !replaced {
+		kept = append(kept, "\r\n\tboundary=\""+newBoundary+"\"")
+	}
+	return strings.Join(kept, ";")
 }
 
 func (p *Part) serializedContentBytes() ([]byte, error) {
