@@ -112,6 +112,15 @@ func TestConformanceHeaders(t *testing.T) {
 				ID            *string         `json:"id"`
 				IDs           []string        `json:"ids"`
 				Params        json.RawMessage `json:"params"`
+				FromName      *string         `json:"from_name"`
+				FromHostname  *string         `json:"from_hostname"`
+				FromAddress   *string         `json:"from_address"`
+				ByName        *string         `json:"by_name"`
+				ByHostname    *string         `json:"by_hostname"`
+				ByAddress     *string         `json:"by_address"`
+				Via           *string         `json:"via"`
+				With          *string         `json:"with"`
+				For           *string         `json:"for"`
 			}
 			if err := json.Unmarshal(c.Expected, &exp); err != nil {
 				t.Fatalf("[%s] unmarshal expected: %v", c.ID, err)
@@ -244,6 +253,46 @@ func TestConformanceHeaders(t *testing.T) {
 				}
 				if !reflect.DeepEqual(gotIDs, wantIDs) {
 					t.Errorf("[%s] IDs() = %#v, want %#v", c.ID, gotIDs, wantIDs)
+				}
+
+			case *mailmime.ReceivedHeader:
+				checkOptStr := func(field, got string, want *string) {
+					if want == nil {
+						if got != "" {
+							t.Errorf("[%s] %s = %q, want empty", c.ID, field, got)
+						}
+					} else if got != *want {
+						t.Errorf("[%s] %s = %q, want %q", c.ID, field, got, *want)
+					}
+				}
+				checkOptStr("FromName", hdr.FromName(), exp.FromName)
+				checkOptStr("FromHostname", hdr.FromHostname(), exp.FromHostname)
+				checkOptStr("FromAddress", hdr.FromAddress(), exp.FromAddress)
+				checkOptStr("ByName", hdr.ByName(), exp.ByName)
+				checkOptStr("ByHostname", hdr.ByHostname(), exp.ByHostname)
+				checkOptStr("ByAddress", hdr.ByAddress(), exp.ByAddress)
+				checkOptStr("via", hdr.ValueFor("via"), exp.Via)
+				checkOptStr("with", hdr.ValueFor("with"), exp.With)
+				checkOptStr("id", hdr.ValueFor("id"), exp.ID)
+				checkOptStr("for", hdr.ValueFor("for"), exp.For)
+				dt := hdr.DateTime()
+				if exp.Timestamp == nil {
+					if dt != nil {
+						t.Errorf("[%s] DateTime() = %v, want nil", c.ID, dt)
+					}
+				} else {
+					if dt == nil {
+						t.Fatalf("[%s] DateTime() = nil, want ts=%d", c.ID, *exp.Timestamp)
+					}
+					if dt.Unix() != *exp.Timestamp {
+						t.Errorf("[%s] DateTime().Unix() = %d, want %d", c.ID, dt.Unix(), *exp.Timestamp)
+					}
+					if exp.ISO8601UTC != nil {
+						gotISO := dt.UTC().Format("2006-01-02T15:04:05-07:00")
+						if gotISO != *exp.ISO8601UTC {
+							t.Errorf("[%s] ISO8601UTC = %q, want %q", c.ID, gotISO, *exp.ISO8601UTC)
+						}
+					}
 				}
 
 			case *mailmime.ParameterHeader:

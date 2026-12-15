@@ -11,7 +11,7 @@ url = "https://github.com/zbateson/mail-mime-parser"
 
 [fixtures]
 count = 88
-source = "github.com/bowerbird-si/laravel-rust-mail-mime@4c9e2a5bbe676332470974c5e80f71afb7876fb0:conformance/fixtures"
+source = "github.com/bowerbird-si/laravel-rust-mail-mime@81987654591073c974fd83dce12be4a60b6158e6:conformance/fixtures"
 path = "testdata/conformance"
 
 [parity]
