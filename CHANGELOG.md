@@ -6,6 +6,16 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
 ### Added
 
-- The package scaffold.
+- Framework-free `mailmime` core package porting `zbateson/mail-mime-parser` v4.0.9 (together with `zbateson/mb-wrapper` v3.0.1 and `zbateson/stream-decorators` v3.0.2, licensed `MIT AND BSD-2-Clause`):
+  - RFC 5322 / 2822 header parsing (`AddressHeader` including address groups, `DateHeader`, `ParameterHeader`, `SubjectHeader`, `IDHeader`, `ReceivedHeader`, `GenericHeader`), RFC 2047 encoded words, and RFC 2231 parameter continuations and charsets.
+  - MIME multipart trees (`multipart/mixed`, `multipart/alternative`, `multipart/related`, `multipart/signed`), Content-ID lookup, `PartFilter` queries, and non-MIME UUEncoded attachment parsing.
+  - Transfer encoding decoders/encoders (`base64`, `quoted-printable`, `x-uuencode`, `7bit`/`8bit`/`binary`) and pure-Go charset conversion across ISO-8859, Windows-125x, CJK, KOI8, and UTF encodings.
+  - Message editing and re-serialisation (`SetTextPart`, `SetHTMLPart`, `AddAttachmentPart`, `AddAttachmentPartFromFile`, `Remove*`, `SetAsMultipartSigned`, `SetSignature`, exact byte preservation for unmodified parts, collision-safe boundary regeneration, and `SetHeaderChecked`/`AddHeaderChecked`).
+  - Untrusted-input resource limits (`MaxInputBytes`, `MaxDecodedBytes`, `MaxPartDepth`, `MaxPartCount`, header counts/bytes/lines/tokens, `MaxCommentDepth`, `StrictLimits`, `StrictCharset`), `SanitizeFilename` / `Part.SafeFilename()`, and `ValidateForForwarding()` / `ExactHeader()`.
+  - Verified against 88 shared PHP-generated conformance fixtures (`parity.toml` level `full`: 39 covered, 2 diverged, 0 planned) plus Go fuzz targets.
+- Laravel for Go v0.3.0 adapter (`laravelmailmime`) with `Package` registration, `MAIL_MIME_*` configuration, `ParseRequest`, `ParseHTTPRequest`, `ParseUpload`, `ParseStored`, `StorePart`, `StoreAttachment`, and `StoreAttachments`.
+- Package documentation (`docs/`) and security threat model (`design/threat-model.md`).
