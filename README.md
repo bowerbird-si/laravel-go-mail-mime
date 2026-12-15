@@ -85,7 +85,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-mail-mime/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-25 tests · 88 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+26 tests · 88 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("Subject: UU\r\n\r\nBody\r\nbegin 644 note.txt\r\n%2&5L;&\\\r\n`\r\nend\r\n")

@@ -1,0 +1,80 @@
+tagline = "Go port of zbateson/mail-mime-parser: streaming MIME email parser and message editor for Laravel for Go."
+lead = "Parses RFC 5322 headers, RFC 2047 encoded words, RFC 2231 parameters, nested multipart trees, and UUEncoded parts with bounded memory and nesting limits. Ships a framework-free core package plus a Laravel for Go adapter for HTTP requests, uploads, and storage. Verified against 88 PHP-generated fixtures."
+install = "go get github.com/bowerbird-si/laravel-go-mail-mime"
+
+[[feature]]
+title = "RFC 5322, 2047, and 2231 headers"
+text = "Parses address lists and groups, dates, IDs, Received hops, quoted strings, comments, encoded words, and RFC 2231 continuations."
+
+[[feature]]
+title = "Multipart trees and UUEncoded parts"
+text = "Handles mixed, alternative, related, and signed messages, Content-ID lookup, PartFilter queries, and legacy non-MIME UUEncoded attachments."
+
+[[feature]]
+title = "Transfer encodings and charsets"
+text = "Decodes base64, quoted-printable, uuencode, and 7bit/8bit/binary parts with pure-Go charset conversion across ISO-8859, Windows-125x, CJK, KOI8, and UTF encodings."
+
+[[feature]]
+title = "Message editing and exact round-trip"
+text = "Updates text, HTML, headers, and attachments or wraps messages as multipart/signed while preserving unmodified parsed parts byte for byte."
+
+[[feature]]
+title = "Bounded parsing for untrusted mail"
+text = "Enforces input size, nesting depth, part count, header budgets, comment depth, and decoded size caps, with filename sanitisation and zero network calls."
+
+[[feature]]
+title = "Laravel for Go adapter"
+text = "Registers a configured parser via laravelmailmime.New() to parse incoming HTTP bodies, uploads, or stored .eml files and save attachments to storage."
+
+[[example]]
+title = "Parse headers, body, and attachments"
+text = "Use the framework-free core package to parse a raw RFC 5322 email and read decoded content."
+lang = "go"
+code = '''
+msg, err := mailmime.ParseString(rawEmail)
+if err != nil {
+	return err
+}
+text, _ := msg.TextContent()
+for _, att := range msg.AllAttachmentParts() {
+	safeName := att.SafeFilename()
+	data, err := att.BinaryContent()
+	if err != nil {
+		return err
+	}
+	fmt.Println(msg.Subject(), len(text), safeName, len(data))
+}
+'''
+
+[[example]]
+title = "Parse an inbound webhook and store attachments"
+text = "Register laravelmailmime.New() and hand attachments directly to Laravel storage with sanitised filenames."
+lang = "go"
+code = '''
+route.Post("/inbound", func(r *web.Request) *web.Response {
+	msg, err := laravelmailmime.ParseRequest(r)
+	if err != nil {
+		return web.Text(err.Error()).WithStatus(http.StatusBadRequest)
+	}
+	stored, err := laravelmailmime.StoreAttachments(r, msg, "inbound")
+	if err != nil {
+		return web.Text(err.Error()).WithStatus(http.StatusInternalServerError)
+	}
+	return web.JSON(map[string]any{"subject": msg.Subject(), "files": stored})
+})
+'''
+
+[[example]]
+title = "Build or edit a MIME message"
+text = "Set text and HTML parts, add an attachment, and serialise back to RFC 5322 bytes."
+lang = "go"
+code = '''
+msg := mailmime.NewMessage()
+msg.SetRawHeader(mailmime.HeaderSubject, "Monthly Statement")
+msg.SetTextPart("Your statement is attached.")
+msg.SetHTMLPart("<p>Your statement is attached.</p>")
+msg.AddAttachmentPart(pdfBytes, "application/pdf", mailmime.AttachmentOptions{
+	Filename: "statement.pdf",
+})
+wire, err := msg.Bytes()
+'''
