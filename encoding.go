@@ -143,6 +143,28 @@ func encodeBase64MIME(data []byte) []byte {
 	return out.Bytes()
 }
 
+// boundedGrowHint returns a safe initial buffer pre-allocation cap so an
+// untrusted large input cannot trigger a huge upfront allocation when maxBytes
+// is small.
+func boundedGrowHint(inputLen int, maxBytes int64) int {
+	const maxInitialAlloc = 64 * 1024
+	hint := inputLen
+	if maxBytes > 0 && int64(hint) > maxBytes {
+		if maxBytes > int64(maxInitialAlloc) {
+			hint = maxInitialAlloc
+		} else {
+			hint = int(maxBytes)
+		}
+	}
+	if hint > maxInitialAlloc {
+		hint = maxInitialAlloc
+	}
+	if hint < 0 {
+		return 0
+	}
+	return hint
+}
+
 // decodeQuotedPrintableForgiving matches PHP's quoted_printable_decode +
 // zbateson/stream-decorators' QuotedPrintableStream:
 // - `=\r\n` and `=\n` (and `=` followed by horizontal whitespace then EOL) are soft line breaks;
@@ -150,7 +172,7 @@ func encodeBase64MIME(data []byte) []byte {
 // - any other `=` is preserved literally as `=`.
 func decodeQuotedPrintableForgiving(raw []byte, maxBytes int64) ([]byte, error) {
 	var out bytes.Buffer
-	out.Grow(len(raw))
+	out.Grow(boundedGrowHint(len(raw), maxBytes))
 	for i := 0; i < len(raw); {
 		b := raw[i]
 		if b != '=' {
@@ -271,31 +293,52 @@ func encodeQuotedPrintableMIME(data []byte) []byte {
 }
 
 // decodeUUEncoded decodes Unix uuencoded content (with or without begin/end
-// wrapper lines), matching PHP's convert_uudecode + zbateson/stream-decorators' UUStream.
+// wrapper lines), matching PHP's convert_uudecode + zbateson/stream-decorators'
+// UUStream. It walks raw lines in place without splitting the entire input and
+// validates encoded line length before emitting bytes.
 func decodeUUEncoded(raw []byte, maxBytes int64) ([]byte, error) {
 	var out bytes.Buffer
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	out.Grow(boundedGrowHint(len(raw), maxBytes))
 	started := false
-	for _, line := range lines {
-		line = strings.TrimRight(line, "\r")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+	for off := 0; off < len(raw); {
+		nl := bytes.IndexByte(raw[off:], '\n')
+		var line []byte
+		if nl >= 0 {
+			line = raw[off : off+nl]
+			off += nl + 1
+		} else {
+			line = raw[off:]
+			off = len(raw)
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
 			continue
 		}
-		lower := strings.ToLower(trimmed)
-		if !started && strings.HasPrefix(lower, "begin ") {
+		if !started && len(trimmed) >= 6 && strings.EqualFold(string(trimmed[:6]), "begin ") {
 			started = true
 			continue
 		}
-		if lower == "end" {
+		if len(trimmed) == 3 && strings.EqualFold(string(trimmed), "end") {
 			break
 		}
-		if line == "`" || line == " " {
+		if len(line) == 1 && (line[0] == '`' || line[0] == ' ') {
 			continue
 		}
 		started = true
 		length := int((line[0] - 0x20) & 0x3f)
 		if length == 0 {
+			continue
+		}
+		// Never synthesize more bytes than the line's encoded characters can represent.
+		availChars := len(line) - 1
+		maxRepresentable := (availChars * 3) / 4
+		if maxRepresentable < length {
+			length = maxRepresentable
+		}
+		if length <= 0 {
 			continue
 		}
 		if maxBytes > 0 && int64(out.Len()+length) > maxBytes {

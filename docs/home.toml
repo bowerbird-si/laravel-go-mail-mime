@@ -1,4 +1,4 @@
-tagline = "Go port of zbateson/mail-mime-parser: streaming MIME email parser and message editor for Laravel for Go."
+tagline = "Go port of zbateson/mail-mime-parser: MIME email parser and message editor for Laravel for Go."
 lead = "Parses RFC 5322 headers, RFC 2047 encoded words, RFC 2231 parameters, nested multipart trees, and UUEncoded parts with bounded memory and nesting limits. Ships a framework-free core package plus a Laravel for Go adapter for HTTP requests, uploads, and storage. Verified against 88 PHP-generated fixtures."
 install = "go get github.com/bowerbird-si/laravel-go-mail-mime"
 

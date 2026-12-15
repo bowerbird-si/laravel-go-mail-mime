@@ -207,8 +207,9 @@ func parseSingleAddressOrGroup(s string, pos *int, inGroup bool, ctx *headerScan
 			}
 			break
 		}
-		if ch == ':' && !hasAngle {
-			// Start of an address group!
+		if ch == ':' && !hasAngle && !inGroup {
+			// Start of an address group (RFC 5322 forbids nested groups, so
+			// recursion depth is strictly bounded to 1).
 			*pos++
 			groupName := filterAndJoinPieces(namePieces)
 			members := parseAddressList(s, pos, true, ctx, comments)
@@ -269,24 +270,22 @@ func parseSingleAddressOrGroup(s string, pos *int, inGroup bool, ctx *headerScan
 			hasAnyToken = true
 			continue
 		}
-		if ch == '=' && *pos+1 < len(s) && s[*pos+1] == '?' {
-			if loc := reMimeWordFind.FindStringIndex(s[*pos:]); loc != nil && loc[0] == 0 {
-				raw := s[*pos : *pos+loc[1]]
-				tok := decodeMimeToken(raw)
-				if tok.err != nil && ctx != nil && ctx.errs != nil {
-					ctx.errs.addError("Header::"+ctx.headerName, tok.err.Error(), LevelError, tok.err)
-				}
-				namePieces = append(namePieces, headerPartPiece{
-					value:                 tok.value,
-					raw:                   raw,
-					isMime:                true,
-					canIgnoreSpacesBefore: true,
-					canIgnoreSpacesAfter:  true,
-				})
-				*pos += loc[1]
-				hasAnyToken = true
-				continue
+		if end, ok := matchMimeWordAt(s, *pos); ok {
+			raw := s[*pos:end]
+			tok := decodeMimeToken(raw)
+			if tok.err != nil && ctx != nil && ctx.errs != nil {
+				ctx.errs.addError("Header::"+ctx.headerName, tok.err.Error(), LevelError, tok.err)
 			}
+			namePieces = append(namePieces, headerPartPiece{
+				value:                 tok.value,
+				raw:                   raw,
+				isMime:                true,
+				canIgnoreSpacesBefore: true,
+				canIgnoreSpacesAfter:  true,
+			})
+			*pos = end
+			hasAnyToken = true
+			continue
 		}
 		if ch == '\\' && *pos+1 < len(s) {
 			if s[*pos+1] == '\r' && *pos+2 < len(s) && s[*pos+2] == '\n' {
@@ -322,8 +321,8 @@ func parseSingleAddressOrGroup(s string, pos *int, inGroup bool, ctx *headerScan
 				c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 				break
 			}
-			if c == '=' && *pos > start && *pos+1 < len(s) && s[*pos+1] == '?' {
-				if loc := reMimeWordFind.FindStringIndex(s[*pos:]); loc != nil && loc[0] == 0 {
+			if c == '=' && *pos > start {
+				if _, ok := matchMimeWordAt(s, *pos); ok {
 					break
 				}
 			}

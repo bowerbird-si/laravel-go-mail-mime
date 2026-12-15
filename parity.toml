@@ -36,9 +36,11 @@ tests = [
 [[ability]]
 id = "parser.parse_stream"
 upstream = "MailMimeParser::parse(resource|StreamInterface, bool)"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Parser.Parse accepts any io.Reader (and ParseFile opens a file) and produces matching parsed messages, but reads raw input into a bounded in-memory buffer (up to MaxInputBytes) and materialises decoded part content (up to MaxDecodedBytes) rather than retaining an open seekable handle and decoding lazily from disk."
 tests = [
+  "gate_regressions_test.go::TestUTF7ChunkedBoundsAndMaxInt64Limits",
   "conformance_test.go::TestConformanceMessages/msg-single-plain-default",
   "edit_test.go::TestAddAttachmentFromFileAndSaveToFile",
   "testdata/conformance/messages.json#msg-single-html-utf8",
@@ -251,6 +253,7 @@ id = "header.get_as"
 upstream = "IMimePart::getHeaderAs() and HeaderFactory::newInstanceOf()"
 status = "covered"
 tests = [
+  "gate_regressions_test.go::TestHeaderAndPartParityEdgeCases",
   "header_test.go::TestSubjectAndGenericHeaders",
   "conformance_test.go::TestConformanceHeaders/header-get-as-custom-address",
   "conformance_test.go::TestConformanceHeaders/header-get-as-custom-date",
@@ -275,6 +278,8 @@ upstream = "IMimePart::setRawHeader(), addRawHeader(), removeHeader(), removeSin
 status = "covered"
 core = true
 tests = [
+  "gate_regressions_test.go::TestHeaderAndPartParityEdgeCases",
+  "gate_regressions_test.go::TestCheckedHeadersAndBoundaryCollisionRegeneration",
   "conformance_test.go::TestConformanceEditing/edit-header-mutations",
   "testdata/conformance/editing.json#edit-header-mutations",
 ]
@@ -393,6 +398,8 @@ upstream = "Charset conversion, aliases, getContent(charset), setCharsetOverride
 status = "covered"
 core = true
 tests = [
+  "gate_regressions_test.go::TestHeaderAndPartParityEdgeCases",
+  "gate_regressions_test.go::TestUTF7ChunkedBoundsAndMaxInt64Limits",
   "parser_test.go::TestCharsetsAndTransferEncodings",
   "conformance_test.go::TestConformanceMessages/msg-charset-windows-1252",
   "conformance_test.go::TestConformanceMessages/msg-charset-shift-jis",
@@ -418,6 +425,7 @@ upstream = "IMessage::getTextPart/Count/Content/Stream, getHtmlPart/Count/Conten
 status = "covered"
 core = true
 tests = [
+  "gate_regressions_test.go::TestHeaderAndPartParityEdgeCases",
   "parser_test.go::TestParseMultipartMixedAlternativeRelated",
   "conformance_test.go::TestConformanceMessages/msg-multipart-alternative",
   "testdata/conformance/messages.json#msg-multipart-alternative",

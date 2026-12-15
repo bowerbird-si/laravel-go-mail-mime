@@ -23,6 +23,11 @@ type PartFilter func(*Part) bool
 
 // Part represents a single MIME part, non-MIME part, or UUEncoded attachment
 // within an email message (PHP equivalent: IMessagePart / IMultiPart / IMimePart / IUUEncodedPart).
+//
+// A parsed [Message] and its [Part] tree are designed for single-goroutine
+// ownership: header parsing populates a lazy cache and content reads may record
+// diagnostics. Callers sharing a message across goroutines must synchronize
+// access externally.
 type Part struct {
 	parent   *Part
 	children []*Part
@@ -38,16 +43,26 @@ type Part struct {
 	rawPartBytes []byte
 	modified     bool
 
-	// Content backing: either raw bytes from the original stream (needs transfer-encoding decode)
+	// Content backing: either raw bytes from the original stream (needs transfer-encoding decode),
+	// re-encoded binary bytes (reencodeOnly = true, already transfer-decoded in part's charset),
 	// or user-attached decoded content (ignoreTransferEncoding = true).
 	hasContent             bool
 	rawContentBytes        []byte
 	ignoreTransferEncoding bool
+	reencodeOnly           bool
 	charsetOverride        string
 
 	// UUEncoded metadata (used when isUU is true).
 	uuMode     int
 	uuFilename string
+}
+
+// Limits returns a copy of the resource [Limits] governing this part.
+func (p *Part) Limits() Limits {
+	if p == nil {
+		return DefaultLimits()
+	}
+	return p.limits
 }
 
 type headerEntry struct {
@@ -568,6 +583,10 @@ func (p *Part) HeaderParameter(header, param string, defaultValue ...string) str
 // SetRawHeader sets or overwrites the header with name at optional 0-based
 // offset (default 0). If no header exists at that offset, a new one is appended
 // (PHP equivalent: IMimePart::setRawHeader).
+//
+// This is a trusted-wire PHP-parity API: it writes name and value verbatim when
+// re-serializing. When populating headers from untrusted input, use
+// [Part.SetHeaderChecked] instead.
 func (p *Part) SetRawHeader(name, value string, offset ...int) *Part {
 	if p == nil {
 		return nil
@@ -595,6 +614,9 @@ func (p *Part) SetRawHeader(name, value string, offset ...int) *Part {
 
 // AddRawHeader appends a new header with name and raw value regardless of
 // existing headers with the same name (PHP equivalent: IMimePart::addRawHeader).
+//
+// This is a trusted-wire PHP-parity API. When adding headers from untrusted
+// input, use [Part.AddHeaderChecked] instead.
 func (p *Part) AddRawHeader(name, value string) *Part {
 	if p == nil {
 		return nil
@@ -606,6 +628,182 @@ func (p *Part) AddRawHeader(name, value string) *Part {
 	})
 	p.markModified()
 	return p
+}
+
+// ValidateHeader validates an RFC 5322 header field name and raw value against
+// header injection: field names must consist of visible US-ASCII characters
+// (0x21..0x7E) excluding ':', and values must not contain NUL bytes or bare CR/LF
+// line breaks (only legal RFC 5322 header folding: CRLF followed by SP or HTAB).
+func ValidateHeader(name, value string) error {
+	if name == "" {
+		return fmt.Errorf("%w: empty header name", ErrInvalidHeader)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 0x21 || c > 0x7e || c == ':' {
+			return fmt.Errorf("%w: illegal character in header name %q", ErrInvalidHeader, name)
+		}
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c == 0 {
+			return fmt.Errorf("%w: NUL byte in header value", ErrInvalidHeader)
+		}
+		if c == '\r' {
+			// Must be followed by \n and then SP or HTAB (RFC 5322 folding).
+			if i+2 >= len(value) || value[i+1] != '\n' || (value[i+2] != ' ' && value[i+2] != '\t') {
+				return fmt.Errorf("%w: illegal line break in header value", ErrInvalidHeader)
+			}
+			i++ // skip '\n'; loop increments past it
+			continue
+		}
+		if c == '\n' {
+			return fmt.Errorf("%w: bare LF in header value", ErrInvalidHeader)
+		}
+	}
+	return nil
+}
+
+// SetHeaderChecked validates name and value with [ValidateHeader] before
+// setting the header at optional 0-based offset.
+func (p *Part) SetHeaderChecked(name, value string, offset ...int) error {
+	if p == nil {
+		return ErrPartNotFound
+	}
+	if err := ValidateHeader(name, value); err != nil {
+		return err
+	}
+	p.SetRawHeader(name, value, offset...)
+	return nil
+}
+
+// AddHeaderChecked validates name and value with [ValidateHeader] before
+// appending the header.
+func (p *Part) AddHeaderChecked(name, value string) error {
+	if p == nil {
+		return ErrPartNotFound
+	}
+	if err := ValidateHeader(name, value); err != nil {
+		return err
+	}
+	p.AddRawHeader(name, value)
+	return nil
+}
+
+func (p *Part) parseEntry(i int) Header {
+	if p.headers[i].parsed == nil {
+		p.headers[i].parsed = parseHeaderWithLimits(
+			p.headers[i].name,
+			p.headers[i].raw,
+			HeaderKindForName(p.headers[i].name),
+			p.limits,
+			p.budget,
+		)
+	}
+	return p.headers[i].parsed
+}
+
+// ExactHeaders returns all parsed headers whose wire field name matches name
+// using exact ASCII case-insensitive comparison (without stripping punctuation
+// such as hyphens or underscores).
+func (p *Part) ExactHeaders(name string) []Header {
+	if p == nil || p.isUU {
+		return nil
+	}
+	var out []Header
+	for i := range p.headers {
+		if strings.EqualFold(p.headers[i].name, name) {
+			out = append(out, p.parseEntry(i))
+		}
+	}
+	return out
+}
+
+// ExactHeader returns the first header whose wire field name matches name using
+// exact ASCII case-insensitive comparison, or nil if none exists.
+func (p *Part) ExactHeader(name string) Header {
+	if p == nil || p.isUU {
+		return nil
+	}
+	for i := range p.headers {
+		if strings.EqualFold(p.headers[i].name, name) {
+			return p.parseEntry(i)
+		}
+	}
+	return nil
+}
+
+// IsIncomplete reports whether this part or any descendant hit a resource limit
+// during parsing (depth, part count, header count, header size, or header
+// tokens). Untouched raw wire bytes of an incomplete message may contain
+// unparsed headers or parts.
+func (p *Part) IsIncomplete() bool {
+	if p == nil {
+		return false
+	}
+	for _, pe := range p.AllErrors(LevelError) {
+		switch pe.Err {
+		case ErrMaxDepthExceeded,
+			ErrMaxPartsExceeded,
+			ErrMaxHeadersExceeded,
+			ErrMaxHeaderSizeExceeded,
+			ErrMaxHeaderTokensExceeded:
+			return true
+		}
+	}
+	return false
+}
+
+var structuralHeaderCanonical = map[string]string{
+	"contenttype":             HeaderContentType,
+	"contenttransferencoding": HeaderContentTransferEncoding,
+	"contentdisposition":      HeaderContentDisposition,
+	"mimeversion":             HeaderMIMEVersion,
+}
+
+// HasAmbiguousStructuralHeaders reports whether this part or any descendant
+// contains duplicate or punctuation-mangled structural MIME headers
+// (Content-Type, Content-Transfer-Encoding, Content-Disposition, MIME-Version).
+func (p *Part) HasAmbiguousStructuralHeaders() bool {
+	if p == nil {
+		return false
+	}
+	for _, part := range p.AllParts(nil) {
+		seen := make(map[string]int, 4)
+		for _, e := range part.headers {
+			canonical, ok := structuralHeaderCanonical[e.norm]
+			if !ok {
+				continue
+			}
+			// Reject punctuation-mangled structural names such as Content_Type or Content--Type.
+			if !strings.EqualFold(e.name, canonical) {
+				return true
+			}
+			seen[e.norm]++
+			if seen[e.norm] > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ValidateForForwarding checks whether this message or part tree was parsed
+// completely and unambiguously so that forwarding its original wire bytes
+// matches the inspected MIME structure. It returns [ErrIncompleteParse] if any
+// parse limit was hit or [ErrAmbiguousHeaders] if duplicate or mangled
+// structural headers are present.
+func (p *Part) ValidateForForwarding() error {
+	if p == nil {
+		return nil
+	}
+	if p.IsIncomplete() {
+		return ErrIncompleteParse
+	}
+	if p.HasAmbiguousStructuralHeaders() {
+		return ErrAmbiguousHeaders
+	}
+	return nil
 }
 
 // RemoveHeader removes all headers matching name
@@ -671,7 +869,7 @@ func (p *Part) BinaryContent() ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxDecodedBytes
 	}
-	if p.ignoreTransferEncoding {
+	if p.ignoreTransferEncoding || p.reencodeOnly {
 		if int64(len(p.rawContentBytes)) > maxBytes {
 			return nil, ErrDecodedSizeLimit
 		}

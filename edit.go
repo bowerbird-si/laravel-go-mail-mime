@@ -40,6 +40,7 @@ func (p *Part) SetContent(data []byte, contentCharset ...string) *Part {
 	p.rawContentBytes = cp
 	p.hasContent = true
 	p.ignoreTransferEncoding = true
+	p.reencodeOnly = false
 	p.markModified()
 	return p
 }
@@ -76,6 +77,7 @@ func (p *Part) DetachContent() *Part {
 	p.hasContent = false
 	p.rawContentBytes = nil
 	p.ignoreTransferEncoding = false
+	p.reencodeOnly = false
 	p.markModified()
 	return p
 }
@@ -454,11 +456,17 @@ func copyContentHeadersAndContent(from, to *Part, move bool) {
 		}
 	}
 	if from.HasContent() {
-		if b, err := from.contentBytes(DefaultCharset); err == nil {
-			to.SetContent(b, DefaultCharset)
-		} else if b, err := from.BinaryContent(); err == nil {
-			to.SetContent(b, DefaultCharset)
-		}
+		// Preserve wire/content representation directly during structural tree
+		// moves so editing never silently drops content if MaxDecodedBytes or
+		// charset conversion would reject decoding.
+		cp := make([]byte, len(from.rawContentBytes))
+		copy(cp, from.rawContentBytes)
+		to.rawContentBytes = cp
+		to.hasContent = true
+		to.ignoreTransferEncoding = from.ignoreTransferEncoding
+		to.reencodeOnly = from.reencodeOnly
+		to.charsetOverride = from.charsetOverride
+		to.markModified()
 	}
 	if move {
 		removeContentHeadersAndContent(from)
@@ -705,6 +713,16 @@ func (m *Message) overwrite8bitContentEncoding() {
 		return strings.EqualFold(p.ContentTransferEncoding(), "8bit")
 	})
 	for _, part := range parts {
+		if part.HasContent() && !part.ignoreTransferEncoding && !part.reencodeOnly {
+			// Decode using the original 8bit transfer encoding (identity) before
+			// changing the Content-Transfer-Encoding header so serialization
+			// re-encodes the original bytes rather than emitting raw 8bit bytes
+			// under a base64 or quoted-printable label.
+			cp := make([]byte, len(part.rawContentBytes))
+			copy(cp, part.rawContentBytes)
+			part.rawContentBytes = cp
+			part.reencodeOnly = true
+		}
 		ct := part.ContentType()
 		if ct == "text/plain" || ct == "text/html" {
 			part.SetRawHeader(HeaderContentTransferEncoding, "quoted-printable")

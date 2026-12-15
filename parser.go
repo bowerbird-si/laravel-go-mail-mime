@@ -44,13 +44,18 @@ func (p *Parser) Parse(r io.Reader) (*Message, error) {
 	if maxIn <= 0 {
 		maxIn = DefaultMaxInputBytes
 	}
-	lr := io.LimitReader(r, maxIn+1)
+	lr := io.LimitReader(r, maxIn)
 	raw, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(raw)) > maxIn {
+	var extra [1]byte
+	n, readErr := r.Read(extra[:])
+	if n > 0 {
 		return nil, ErrInputTooLarge
+	}
+	if readErr != nil && readErr != io.EOF {
+		return nil, readErr
 	}
 	return p.ParseBytes(raw)
 }
@@ -123,6 +128,11 @@ func (p *Parser) ParseBytes(raw []byte) (*Message, error) {
 
 	msg := &Message{Part: root}
 	if p.limits.StrictLimits {
+		// Eagerly parse all headers in strict mode so header token budget
+		// exhaustion surfaces from Parse rather than only on later access.
+		for _, part := range msg.AllParts(nil) {
+			_ = part.AllHeaders()
+		}
 		for _, pe := range msg.AllErrors(LevelError) {
 			if pe.Err == ErrMaxDepthExceeded ||
 				pe.Err == ErrMaxPartsExceeded ||
@@ -186,8 +196,14 @@ func (s *parseState) readBoundaryLine() (string, bool) {
 	}
 	s.pos = end
 	line := s.data[start:end]
-	trimmed := bytes.TrimRight(line, "\r\n")
-	s.lastLineEndLen = len(line) - len(trimmed)
+	endLen := 0
+	if bytes.HasSuffix(line, []byte("\r\n")) {
+		endLen = 2
+	} else if bytes.HasSuffix(line, []byte("\n")) || bytes.HasSuffix(line, []byte("\r")) {
+		endLen = 1
+	}
+	trimmed := line[:len(line)-endLen]
+	s.lastLineEndLen = endLen
 	if len(line) > 2047 {
 		return "", true
 	}
@@ -348,6 +364,7 @@ func (s *parseState) matchBoundary(n *mimeNode, line string) bool {
 			}
 			if bIdx == 1 {
 				owner.endBoundaryFound = true
+				owner.partEnd = s.pos
 				s.releaseBoundary(owner)
 			}
 			return true
@@ -464,9 +481,6 @@ afterContent:
 		s.releaseBoundary(childNode)
 	}
 
-	if n.endBoundaryFound && n.partEnd < s.pos {
-		n.partEnd = s.pos
-	}
 	if n.parent == nil {
 		n.part.rawPartBytes = s.data
 	} else if n.partEnd >= n.partStart && n.partEnd <= len(s.data) {
@@ -477,19 +491,27 @@ afterContent:
 var reUUBeginLine = regexp.MustCompile(`^begin ([0-7]{3}) (.*)$`)
 
 // parseNonMimeMessage parses a plain-text non-MIME message and any embedded
-// UUEncoded attachments (matching NonMimeParserService).
+// UUEncoded attachments (matching NonMimeParserService), enforcing MaxPartCount
+// as attachments are discovered so untrusted inputs cannot allocate unbounded
+// descriptor slices before limits fire.
 func (s *parseState) parseNonMimeMessage(root *Part) {
 	bodyStart := s.pos
 	bodyEnd := bodyStart
 
-	type uuFound struct {
-		start    int
-		end      int
-		mode     int
-		filename string
+	var curChild *Part
+	var curStart int
+	var curEnd int
+	finalizeUU := func() {
+		if curChild == nil {
+			return
+		}
+		if curEnd > curStart {
+			curChild.hasContent = true
+			curChild.rawPartBytes = s.data[curStart:curEnd]
+			curChild.rawContentBytes = s.data[curStart:curEnd]
+		}
+		curChild = nil
 	}
-	var uuParts []uuFound
-	var curUU *uuFound
 
 	for s.pos < len(s.data) {
 		lineStart := s.pos
@@ -499,53 +521,41 @@ func (s *parseState) parseNonMimeMessage(root *Part) {
 		}
 		trimmed := strings.TrimSpace(string(lineBytes))
 		if m := reUUBeginLine.FindStringSubmatch(trimmed); m != nil {
-			if curUU != nil {
-				curUU.end = lineStart
-				uuParts = append(uuParts, *curUU)
+			if curChild != nil {
+				curEnd = lineStart
+				finalizeUU()
 			} else {
 				bodyEnd = lineStart
 			}
-			mode, _ := strconv.Atoi(m[1])
-			curUU = &uuFound{
-				start:    lineStart,
-				end:      s.pos,
-				mode:     mode,
-				filename: m[2],
+			if s.partCount >= s.limits.MaxPartCount {
+				root.errs.addError("Part", fmt.Sprintf("Maximum message part count of %d reached", s.limits.MaxPartCount), LevelError, ErrMaxPartsExceeded)
+				break
 			}
+			s.partCount++
+			mode, _ := strconv.Atoi(m[1])
+			curStart = lineStart
+			curEnd = s.pos
+			curChild = &Part{
+				parent:     root,
+				isUU:       true,
+				uuMode:     mode,
+				uuFilename: m[2],
+				limits:     s.limits,
+				budget:     s.budget,
+			}
+			root.children = append(root.children, curChild)
 			continue
 		}
-		if curUU != nil {
-			curUU.end = s.pos
+		if curChild != nil {
+			curEnd = s.pos
 		} else {
 			bodyEnd = s.pos
 		}
 	}
-	if curUU != nil {
-		uuParts = append(uuParts, *curUU)
-	}
+	finalizeUU()
 
 	if bodyEnd > bodyStart {
 		root.hasContent = true
 		root.rawContentBytes = s.data[bodyStart:bodyEnd]
-	}
-
-	for _, uu := range uuParts {
-		if s.partCount >= s.limits.MaxPartCount {
-			root.errs.addError("Part", fmt.Sprintf("Maximum message part count of %d reached", s.limits.MaxPartCount), LevelError, ErrMaxPartsExceeded)
-			break
-		}
-		s.partCount++
-		child := &Part{
-			parent:          root,
-			isUU:            true,
-			uuMode:          uu.mode,
-			uuFilename:      uu.filename,
-			limits:          s.limits,
-			budget:          s.budget,
-			hasContent:      uu.end > uu.start,
-			rawPartBytes:    s.data[uu.start:uu.end],
-			rawContentBytes: s.data[uu.start:uu.end],
-		}
-		root.children = append(root.children, child)
 	}
 }

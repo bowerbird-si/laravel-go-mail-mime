@@ -9,6 +9,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/storage"
@@ -166,7 +167,22 @@ func StorePartOn(ctx context.Context, disk *storage.Disk, part *mailmime.Part, d
 	if err := validateStoragePath(destPath); err != nil {
 		return 0, err
 	}
-	data, err := part.BinaryContent()
+	var data []byte
+	var err error
+	if part.IsMultiPart() || (!part.HasContent() && part.ChildCount(nil) > 0) {
+		data, err = part.Bytes()
+		if err == nil {
+			maxBytes := part.Limits().MaxDecodedBytes
+			if maxBytes <= 0 {
+				maxBytes = mailmime.DefaultMaxDecodedBytes
+			}
+			if int64(len(data)) > maxBytes {
+				return 0, mailmime.ErrDecodedSizeLimit
+			}
+		}
+	} else {
+		data, err = part.BinaryContent()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -179,12 +195,17 @@ func StorePartOn(ctx context.Context, disk *storage.Disk, part *mailmime.Part, d
 // StoreAttachment writes a single attachment part into dir on the application's
 // configured storage disk using [mailmime.Part.SafeFilename] (falling back to
 // "attachment" when the part has no safe filename).
+//
+// Existing objects at the derived key are overwritten; applications sharing a
+// storage disk across messages should pass a fresh, application-generated
+// directory per message (for example, using a UUID).
 func StoreAttachment(ctx context.Context, part *mailmime.Part, dir string) (StoredAttachment, error) {
 	return StoreAttachmentOn(ctx, defaultDisk(ctx), part, dir)
 }
 
 // StoreAttachmentOn writes a single attachment part into dir on disk using its
-// sanitised filename.
+// sanitised filename. Existing objects at the derived key are overwritten; pass
+// a unique per-message directory when sharing a disk across messages.
 func StoreAttachmentOn(ctx context.Context, disk *storage.Disk, part *mailmime.Part, dir string) (StoredAttachment, error) {
 	if part == nil {
 		return StoredAttachment{}, mailmime.ErrPartNotFound
@@ -215,17 +236,27 @@ func StoreAttachmentOn(ctx context.Context, disk *storage.Disk, part *mailmime.P
 }
 
 // StoreAttachments writes every attachment of msg into dir on the application's
-// configured storage disk. Duplicate sanitised filenames receive numeric
-// suffixes ("report-2.pdf") so later attachments never overwrite earlier ones.
+// configured storage disk. Duplicate sanitised filenames within the same call
+// receive numeric suffixes ("report-2.pdf") while remaining within 255 UTF-8
+// bytes. Total decoded bytes written across the batch are bounded by
+// msg.Limits().MaxDecodedBytes.
+//
+// Existing objects already stored in dir from earlier calls may be overwritten;
+// pass a fresh application-generated directory per message when sharing storage.
 func StoreAttachments(ctx context.Context, msg *mailmime.Message, dir string) ([]StoredAttachment, error) {
 	return StoreAttachmentsOn(ctx, defaultDisk(ctx), msg, dir)
 }
 
 // StoreAttachmentsOn writes every attachment of msg into dir on disk with
-// sanitised, collision-free filenames.
+// sanitised filenames deduplicated within the call and bounded in aggregate by
+// msg.Limits().MaxDecodedBytes. Pass a unique per-message directory to avoid
+// overwriting objects from earlier messages.
 func StoreAttachmentsOn(ctx context.Context, disk *storage.Disk, msg *mailmime.Message, dir string) ([]StoredAttachment, error) {
 	if msg == nil {
 		return nil, mailmime.ErrPartNotFound
+	}
+	if disk == nil {
+		return nil, errors.New("laravelmailmime: storage disk is nil")
 	}
 	cleanDir, err := cleanStorageDir(dir)
 	if err != nil {
@@ -235,6 +266,11 @@ func StoreAttachmentsOn(ctx context.Context, disk *storage.Disk, msg *mailmime.M
 	if len(atts) == 0 {
 		return nil, nil
 	}
+	maxTotal := msg.Limits().MaxDecodedBytes
+	if maxTotal <= 0 {
+		maxTotal = mailmime.DefaultMaxDecodedBytes
+	}
+	var totalBytes int64
 	used := make(map[string]int, len(atts))
 	stored := make([]StoredAttachment, 0, len(atts))
 	for _, att := range atts {
@@ -247,20 +283,37 @@ func StoreAttachmentsOn(ctx context.Context, disk *storage.Disk, msg *mailmime.M
 		if cleanDir != "" {
 			dest = cleanDir + "/" + unique
 		}
-		n, err := StorePartOn(ctx, disk, att, dest)
+		if err := validateStoragePath(dest); err != nil {
+			return stored, err
+		}
+		var data []byte
+		if att.IsMultiPart() || (!att.HasContent() && att.ChildCount(nil) > 0) {
+			data, err = att.Bytes()
+		} else {
+			data, err = att.BinaryContent()
+		}
 		if err != nil {
 			return stored, err
 		}
+		if totalBytes+int64(len(data)) > maxTotal {
+			return stored, mailmime.ErrDecodedSizeLimit
+		}
+		if err := disk.Put(ctx, dest, data); err != nil {
+			return stored, err
+		}
+		totalBytes += int64(len(data))
 		stored = append(stored, StoredAttachment{
 			Path:             dest,
 			OriginalFilename: att.Filename(),
 			SafeFilename:     unique,
 			ContentType:      att.ContentType(),
-			Size:             n,
+			Size:             int64(len(data)),
 		})
 	}
 	return stored, nil
 }
+
+const maxStorageFilenameBytes = 255
 
 func deduplicateFilename(name string, used map[string]int) string {
 	lower := strings.ToLower(name)
@@ -269,12 +322,28 @@ func deduplicateFilename(name string, used map[string]int) string {
 		return name
 	}
 	ext := path.Ext(name)
+	if len(ext) > 32 {
+		ext = ""
+	}
 	stem := strings.TrimSuffix(name, ext)
 	if stem == "" {
 		stem = "attachment"
 	}
 	for n := used[lower] + 1; ; n++ {
-		candidate := fmt.Sprintf("%s-%d%s", stem, n, ext)
+		suffix := fmt.Sprintf("-%d%s", n, ext)
+		budget := maxStorageFilenameBytes - len(suffix)
+		trimmedStem := stem
+		if budget < 1 {
+			suffix = fmt.Sprintf("-%d", n)
+			budget = maxStorageFilenameBytes - len(suffix)
+		}
+		if len(trimmedStem) > budget {
+			trimmedStem = truncateUTF8Bytes(trimmedStem, budget)
+			if trimmedStem == "" {
+				trimmedStem = "a"
+			}
+		}
+		candidate := trimmedStem + suffix
 		candLower := strings.ToLower(candidate)
 		if used[candLower] == 0 {
 			used[lower] = n
@@ -282,6 +351,21 @@ func deduplicateFilename(name string, used map[string]int) string {
 			return candidate
 		}
 	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		w := utf8.RuneLen(r)
+		if i+w > maxBytes {
+			break
+		}
+		end = i + w
+	}
+	return s[:end]
 }
 
 func validateStoragePath(p string) error {

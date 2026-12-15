@@ -250,25 +250,23 @@ func scanGenericTokens(s string, parseComments, parseQuotes bool, ctx *headerSca
 			break
 		}
 		// Check for RFC 2047 encoded word.
-		if s[pos] == '=' && pos+1 < len(s) && s[pos+1] == '?' {
-			if loc := reMimeWordFind.FindStringIndex(s[pos:]); loc != nil && loc[0] == 0 {
-				raw := s[pos : pos+loc[1]]
-				tok := decodeMimeToken(raw)
-				if tok.err != nil && ctx != nil && ctx.errs != nil {
-					ctx.errs.addError("Header::"+ctx.headerName, tok.err.Error(), LevelError, tok.err)
-				}
-				pieces = append(pieces, headerPartPiece{
-					value:                 tok.value,
-					raw:                   raw,
-					isMime:                true,
-					canIgnoreSpacesBefore: true,
-					canIgnoreSpacesAfter:  true,
-					charset:               tok.charset,
-					language:              tok.language,
-				})
-				pos += loc[1]
-				continue
+		if end, ok := matchMimeWordAt(s, pos); ok {
+			raw := s[pos:end]
+			tok := decodeMimeToken(raw)
+			if tok.err != nil && ctx != nil && ctx.errs != nil {
+				ctx.errs.addError("Header::"+ctx.headerName, tok.err.Error(), LevelError, tok.err)
 			}
+			pieces = append(pieces, headerPartPiece{
+				value:                 tok.value,
+				raw:                   raw,
+				isMime:                true,
+				canIgnoreSpacesBefore: true,
+				canIgnoreSpacesAfter:  true,
+				charset:               tok.charset,
+				language:              tok.language,
+			})
+			pos = end
+			continue
 		}
 		ch := s[pos]
 		if ch == '\\' && pos+1 < len(s) {
@@ -327,8 +325,8 @@ func scanGenericTokens(s string, parseComments, parseQuotes bool, ctx *headerSca
 			if parseQuotes && c == '"' {
 				break
 			}
-			if c == '=' && pos > start && pos+1 < len(s) && s[pos+1] == '?' {
-				if loc := reMimeWordFind.FindStringIndex(s[pos:]); loc != nil && loc[0] == 0 {
+			if c == '=' && pos > start {
+				if _, ok := matchMimeWordAt(s, pos); ok {
 					break
 				}
 			}
@@ -379,23 +377,21 @@ func parseSubjectHeader(name, value string, lim Limits, budget *headerBudget) *S
 			pieces = append(pieces, headerPartPiece{value: rem, raw: value[pos:]})
 			break
 		}
-		if value[pos] == '=' && pos+1 < len(value) && value[pos+1] == '?' {
-			if loc := reMimeWordFind.FindStringIndex(value[pos:]); loc != nil && loc[0] == 0 {
-				raw := value[pos : pos+loc[1]]
-				tok := decodeMimeToken(raw)
-				if tok.err != nil {
-					h.errs.addError("Header::"+name, tok.err.Error(), LevelError, tok.err)
-				}
-				pieces = append(pieces, headerPartPiece{
-					value:                 tok.value,
-					raw:                   raw,
-					isMime:                true,
-					canIgnoreSpacesBefore: true,
-					canIgnoreSpacesAfter:  true,
-				})
-				pos += loc[1]
-				continue
+		if end, ok := matchMimeWordAt(value, pos); ok {
+			raw := value[pos:end]
+			tok := decodeMimeToken(raw)
+			if tok.err != nil {
+				h.errs.addError("Header::"+name, tok.err.Error(), LevelError, tok.err)
 			}
+			pieces = append(pieces, headerPartPiece{
+				value:                 tok.value,
+				raw:                   raw,
+				isMime:                true,
+				canIgnoreSpacesBefore: true,
+				canIgnoreSpacesAfter:  true,
+			})
+			pos = end
+			continue
 		}
 		if value[pos] == ' ' || value[pos] == '\t' || value[pos] == '\r' || value[pos] == '\n' {
 			start := pos
@@ -419,8 +415,8 @@ func parseSubjectHeader(name, value string, lim Limits, budget *headerBudget) *S
 			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 				break
 			}
-			if c == '=' && pos > start && pos+1 < len(value) && value[pos+1] == '?' {
-				if loc := reMimeWordFind.FindStringIndex(value[pos:]); loc != nil && loc[0] == 0 {
+			if c == '=' && pos > start {
+				if _, ok := matchMimeWordAt(value, pos); ok {
 					break
 				}
 			}

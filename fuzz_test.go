@@ -13,6 +13,8 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--\r\n"))
 	f.Add([]byte("Subject: UU\r\n\r\ntext\r\nbegin 644 f.txt\r\n#0V%T\r\n`\r\nend\r\n"))
 	f.Add([]byte("Content-Type: text/plain; charset=ISO-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=E9=\r\n"))
+	f.Add([]byte("MIME-Version: 1.0\r\nContent-Type: text/plain; foo\\\r\n\r\nbody"))
+	f.Add([]byte("MIME-Version: 1.0\r\nContent-Type: text/plain; foo=bar\\\r\n\r\nbody"))
 
 	parser := mailmime.NewParser(
 		mailmime.WithMaxPartDepth(16),
@@ -40,6 +42,10 @@ func FuzzParse(f *testing.F) {
 			_ = att.SafeFilename()
 			_, _ = att.BinaryContent()
 		}
+		_ = msg.ValidateForForwarding()
+		_, _ = msg.Bytes()
+		// Exercise modified re-serialization path as well as untouched raw bytes.
+		_ = msg.SetHeaderChecked("X-Fuzz", "ok")
 		_, _ = msg.Bytes()
 	})
 }
@@ -51,6 +57,8 @@ func FuzzParseHeader(f *testing.F) {
 	f.Add("Received", `from a (b.example [192.0.2.1]) by c; Thu, 13 Mar 2014 15:02:47 +0000`)
 	f.Add("References", `<1@example.com> (c) <2@example.test>`)
 	f.Add("Subject", `=?ISO-8859-1?B?Y2Fm6Q==?=`)
+	f.Add("Content-Type", `text/plain; foo\`)
+	f.Add("Content-Type", `text/plain; foo=bar\`)
 
 	f.Fuzz(func(t *testing.T, name, value string) {
 		if len(name) > 256 || len(value) > 8192 {
@@ -74,8 +82,8 @@ func FuzzSanitizeFilename(f *testing.F) {
 			return
 		}
 		got := mailmime.SanitizeFilename(name)
-		if strings.ContainsAny(got, "/\\\x00") {
-			t.Fatalf("SanitizeFilename(%q) leaked separator or NUL: %q", name, got)
+		if strings.ContainsAny(got, "/\\\x00<>:\"|?*") {
+			t.Fatalf("SanitizeFilename(%q) leaked unsafe char: %q", name, got)
 		}
 		if got == "." || got == ".." {
 			t.Fatalf("SanitizeFilename(%q) returned traversal segment: %q", name, got)

@@ -568,13 +568,18 @@ func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		return io.ReadAll(r)
 	}
-	lr := io.LimitReader(r, maxBytes+1)
+	lr := io.LimitReader(r, maxBytes)
 	data, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > maxBytes {
+	var extra [1]byte
+	n, readErr := r.Read(extra[:])
+	if n > 0 {
 		return nil, ErrDecodedSizeLimit
+	}
+	if readErr != nil && readErr != io.EOF {
+		return nil, readErr
 	}
 	return data, nil
 }
@@ -589,7 +594,7 @@ func sanitizeUTF8(data []byte, maxBytes int64) ([]byte, error) {
 		return out, nil
 	}
 	var b bytes.Buffer
-	b.Grow(len(data))
+	b.Grow(boundedGrowHint(len(data), maxBytes))
 	for i := 0; i < len(data); {
 		r, size := utf8.DecodeRune(data[i:])
 		if r == utf8.RuneError && size == 1 {
@@ -641,10 +646,17 @@ func encodeUTF32(data []byte, bigEndian bool, maxBytes int64) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// decodeUTF7 decodes RFC 2152 UTF-7 into UTF-8.
+// decodeUTF7 decodes RFC 2152 UTF-7 into UTF-8 using bounded fixed-size chunks
+// so temporary allocations remain small regardless of shifted-run length.
 func decodeUTF7(data []byte, maxBytes int64) ([]byte, error) {
 	var out bytes.Buffer
-	out.Grow(len(data))
+	out.Grow(boundedGrowHint(len(data), maxBytes))
+	// Chunk size must be a multiple of 8 base64 chars (= 6 bytes = 3 UTF-16 code units)
+	// so every non-final chunk decodes to an exact integer number of UTF-16 units.
+	const b64ChunkSize = 1024 // 1024 = 128 * 8 -> 768 raw bytes = 384 UTF-16 units
+	var rawBuf [768]byte
+	var u16Buf [385]uint16
+
 	for i := 0; i < len(data); {
 		if data[i] != '+' {
 			out.WriteByte(data[i])
@@ -667,20 +679,57 @@ func decodeUTF7(data []byte, maxBytes int64) ([]byte, error) {
 		for i < len(data) && isUTF7Base64(data[i]) {
 			i++
 		}
-		b64 := string(data[start:i])
+		run := data[start:i]
 		if i < len(data) && data[i] == '-' {
 			i++
 		}
-		raw, err := base64.RawStdEncoding.DecodeString(b64)
-		if err != nil {
+		if len(run) == 0 {
 			continue
 		}
-		u16 := make([]uint16, 0, len(raw)/2)
-		for j := 0; j+1 < len(raw); j += 2 {
-			u16 = append(u16, uint16(raw[j])<<8|uint16(raw[j+1]))
+		// Validate base64 length modulo 4 (cannot have remainder 1 in valid RawStdEncoding).
+		if len(run)%4 == 1 {
+			continue
 		}
-		for _, r := range utf16.Decode(u16) {
-			out.WriteRune(r)
+		var carrySurrogate uint16
+		hasCarry := false
+		for off := 0; off < len(run); {
+			end := off + b64ChunkSize
+			if end > len(run) {
+				end = len(run)
+			}
+			n, err := base64.RawStdEncoding.Decode(rawBuf[:], run[off:end])
+			if err != nil {
+				hasCarry = false
+				break
+			}
+			off = end
+			u16 := u16Buf[:0]
+			if hasCarry {
+				u16 = append(u16, carrySurrogate)
+				hasCarry = false
+			}
+			for j := 0; j+1 < n; j += 2 {
+				u16 = append(u16, uint16(rawBuf[j])<<8|uint16(rawBuf[j+1]))
+			}
+			// If more chunks follow and the last unit is an unpaired high surrogate,
+			// carry it into the next chunk so surrogate pairs stay intact.
+			if off < len(run) && len(u16) > 0 {
+				last := u16[len(u16)-1]
+				if last >= 0xD800 && last <= 0xDBFF {
+					carrySurrogate = last
+					hasCarry = true
+					u16 = u16[:len(u16)-1]
+				}
+			}
+			for _, r := range utf16.Decode(u16) {
+				out.WriteRune(r)
+				if maxBytes > 0 && int64(out.Len()) > maxBytes {
+					return nil, ErrDecodedSizeLimit
+				}
+			}
+		}
+		if hasCarry {
+			out.WriteRune(utf8.RuneError)
 			if maxBytes > 0 && int64(out.Len()) > maxBytes {
 				return nil, ErrDecodedSizeLimit
 			}
@@ -691,10 +740,15 @@ func decodeUTF7(data []byte, maxBytes int64) ([]byte, error) {
 
 func encodeUTF7(data []byte, maxBytes int64) ([]byte, error) {
 	var out bytes.Buffer
+	out.Grow(boundedGrowHint(len(data), maxBytes))
 	var pending []uint16
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
+		}
+		encodedLen := base64.RawStdEncoding.EncodedLen(len(pending) * 2)
+		if maxBytes > 0 && int64(out.Len())+2+int64(encodedLen) > maxBytes {
+			return ErrDecodedSizeLimit
 		}
 		raw := make([]byte, len(pending)*2)
 		for i, v := range pending {
@@ -705,9 +759,6 @@ func encodeUTF7(data []byte, maxBytes int64) ([]byte, error) {
 		out.WriteString(base64.RawStdEncoding.EncodeToString(raw))
 		out.WriteByte('-')
 		pending = pending[:0]
-		if maxBytes > 0 && int64(out.Len()) > maxBytes {
-			return ErrDecodedSizeLimit
-		}
 		return nil
 	}
 	for _, r := range string(data) {
@@ -715,17 +766,26 @@ func encodeUTF7(data []byte, maxBytes int64) ([]byte, error) {
 			if err := flush(); err != nil {
 				return nil, err
 			}
+			if maxBytes > 0 && int64(out.Len()+2) > maxBytes {
+				return nil, ErrDecodedSizeLimit
+			}
 			out.WriteString("+-")
 		} else if r >= 0x20 && r <= 0x7e {
 			if err := flush(); err != nil {
 				return nil, err
 			}
+			if maxBytes > 0 && int64(out.Len()+1) > maxBytes {
+				return nil, ErrDecodedSizeLimit
+			}
 			out.WriteByte(byte(r))
 		} else {
 			pending = utf16.AppendRune(pending, r)
-		}
-		if maxBytes > 0 && int64(out.Len()) > maxBytes {
-			return nil, ErrDecodedSizeLimit
+			if maxBytes > 0 {
+				projected := int64(out.Len()) + 2 + int64(base64.RawStdEncoding.EncodedLen(len(pending)*2))
+				if projected > maxBytes {
+					return nil, ErrDecodedSizeLimit
+				}
+			}
 		}
 	}
 	if err := flush(); err != nil {

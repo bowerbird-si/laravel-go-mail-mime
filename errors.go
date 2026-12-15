@@ -56,6 +56,16 @@ var (
 	// ErrPartNotFound is returned when a referenced part or attachment index does
 	// not exist.
 	ErrPartNotFound = errors.New("mailmime: part not found")
+
+	// ErrIncompleteParse is returned by [Part.ValidateForForwarding] when the
+	// message hit a resource limit during parsing and its raw wire bytes may
+	// contain unparsed headers or parts.
+	ErrIncompleteParse = errors.New("mailmime: message parse was incomplete due to resource limits")
+
+	// ErrAmbiguousHeaders is returned by [Part.ValidateForForwarding] when a part
+	// contains duplicate or punctuation-mangled structural MIME headers
+	// (Content-Type, Content-Transfer-Encoding, Content-Disposition, MIME-Version).
+	ErrAmbiguousHeaders = errors.New("mailmime: ambiguous or duplicate structural MIME headers")
 )
 
 // ErrorLevel mirrors PHP PSR-3 log levels used by zbateson/mail-mime-parser's

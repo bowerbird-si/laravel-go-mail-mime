@@ -28,11 +28,11 @@ route.Post("/inbound", func(r *web.Request) *web.Response {
 })
 ```
 
-**How it works and pitfalls:** `ParseRequest` bounds body reads to `MaxInputBytes` so a hostile webhook cannot exhaust memory. `StoreAttachments` derives basenames with `Part.SafeFilename()`, strips traversal segments (`../../etc/invoice.pdf` becomes `invoice.pdf`), and appends `-2`, `-3`, etc. when two attachments share the same sanitised name.
+**How it works and pitfalls:** `ParseRequest` bounds body reads to `MaxInputBytes` so a hostile webhook cannot exhaust memory. `StoreAttachments` derives basenames with `Part.SafeFilename()`, strips traversal segments (`../../etc/invoice.pdf` becomes `invoice.pdf`), and appends `-2`, `-3`, etc. within a single call when two attachments share the same sanitised name (staying within 255 UTF-8 bytes). Because storage writes overwrite existing objects at the same key, always pass a fresh per-message directory (such as `inbound/<message-id>`) rather than reusing one directory across messages.
 
 ## Parse a stored `.eml` file and extract one attachment
 
-**Goal:** Stream a raw email already saved on a Laravel storage disk (local or S3) and extract a single attachment to another storage path without loading temporary files onto local disk.
+**Goal:** Read a raw email already saved on a Laravel storage disk (local or S3) and extract a single attachment to a per-message storage directory without writing temporary files onto local disk.
 
 ```go
 msg, err := laravelmailmime.ParseStored(ctx, "raw/msg-1.eml")
@@ -42,7 +42,7 @@ if err != nil {
 if msg.AttachmentCount() == 0 {
 	return nil
 }
-info, err := laravelmailmime.StoreAttachment(ctx, msg.AttachmentPart(0), "extracted")
+info, err := laravelmailmime.StoreAttachment(ctx, msg.AttachmentPart(0), "extracted/msg-1")
 if err != nil {
 	return err
 }

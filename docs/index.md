@@ -1,6 +1,6 @@
 # laravel-go-mail-mime
 
-Go port of [`zbateson/mail-mime-parser`](https://github.com/zbateson/mail-mime-parser): streaming MIME email parser and message editor for Go and Laravel for Go.
+Go port of [`zbateson/mail-mime-parser`](https://github.com/zbateson/mail-mime-parser): MIME email parser and message editor for Go and Laravel for Go.
 
 It parses RFC 5322 and MIME messages, decodes RFC 2047 encoded words and RFC 2231 parameters, traverses multipart and UUEncoded part trees, edits and re-serialises messages, and ships a framework-free core package (`mailmime`) alongside a Laravel for Go adapter (`laravelmailmime`).
 

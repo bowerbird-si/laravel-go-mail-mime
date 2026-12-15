@@ -35,6 +35,7 @@ var (
 	reTrailingUT     = regexp.MustCompile(`UT$`)
 	reLeadingWeekday = regexp.MustCompile(`^\p{L}+,\s*`)
 	reExtraSpaces    = regexp.MustCompile(`\s+`)
+	reTwoDigitYear   = regexp.MustCompile(`^(\d{1,2}\s+[A-Za-z]{3,9}\s+)(\d{2})(\s+\d{1,2}:\d{2})`)
 )
 
 func parseDateHeader(name, value string, lim Limits, budget *headerBudget) *DateHeader {
@@ -89,6 +90,20 @@ func parseEmailDate(raw string) (time.Time, bool) {
 	// Strip leading weekday (handles non-English or wrong weekdays cleanly).
 	s = reLeadingWeekday.ReplaceAllString(s, "")
 	s = strings.TrimSpace(s)
+
+	// Expand 2-digit years matching PHP DateTime (00-69 -> 2000-2069, 70-99 -> 1970-1999).
+	s = reTwoDigitYear.ReplaceAllStringFunc(s, func(match string) string {
+		m := reTwoDigitYear.FindStringSubmatch(match)
+		if len(m) != 4 {
+			return match
+		}
+		yy := (int(m[2][0]-'0') * 10) + int(m[2][1]-'0')
+		century := "19"
+		if yy <= 69 {
+			century = "20"
+		}
+		return m[1] + century + m[2] + m[3]
+	})
 
 	// Normalize obsolete RFC 2822 zone names (EST, PST, GMT, etc.) to explicit
 	// numeric offsets BEFORE mail.ParseDate / time.Parse so Go never fabricates

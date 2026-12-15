@@ -13,6 +13,38 @@ var (
 	reMimeWordFind  = regexp.MustCompile(`=\?[^?=]+\?[QBqb]\?[^?]+\?=`)
 )
 
+// matchMimeWordAt checks whether s[pos:] begins with an RFC 2047 encoded word
+// matching `=\?[^?=]+\?[QBqb]\?[^?]+\?=`. Scanning stops at the first `?` in
+// each field so repeated checks across a header are strictly O(n) in total.
+func matchMimeWordAt(s string, pos int) (int, bool) {
+	n := len(s)
+	if pos+6 >= n || s[pos] != '=' || s[pos+1] != '?' {
+		return 0, false
+	}
+	i := pos + 2
+	for i < n && s[i] != '?' && s[i] != '=' {
+		i++
+	}
+	if i == pos+2 || i+4 >= n || s[i] != '?' {
+		return 0, false
+	}
+	enc := s[i+1]
+	if enc != 'Q' && enc != 'q' && enc != 'B' && enc != 'b' {
+		return 0, false
+	}
+	if s[i+2] != '?' {
+		return 0, false
+	}
+	j := i + 3
+	for j < n && s[j] != '?' {
+		j++
+	}
+	if j == i+3 || j+1 >= n || s[j] != '?' || s[j+1] != '=' {
+		return 0, false
+	}
+	return j + 2, true
+}
+
 // mimeTokenDecoded holds the result of decoding a single RFC 2047 encoded word.
 type mimeTokenDecoded struct {
 	raw      string
@@ -267,20 +299,12 @@ type headerScanContext struct {
 	headerName      string
 }
 
-func (c *headerScanContext) effectiveTokenLimit() int {
+func (c *headerScanContext) consumeToken() bool {
 	limit := c.maxTokens
 	if limit <= 0 {
 		limit = DefaultMaxHeaderTokenCount
 	}
-	if c.budget != nil && c.budget.remainingTokens < limit {
-		limit = c.budget.remainingTokens
-	}
-	return limit
-}
-
-func (c *headerScanContext) consumeToken() bool {
-	limit := c.effectiveTokenLimit()
-	if c.tokensUsed >= limit {
+	if c.tokensUsed >= limit || (c.budget != nil && c.budget.remainingTokens <= 0) {
 		if !c.truncated {
 			c.truncated = true
 			if c.errs != nil {

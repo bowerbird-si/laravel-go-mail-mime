@@ -200,3 +200,70 @@ func TestConfigEnvLimitsAndValidation(t *testing.T) {
 		t.Fatalf("Validate invalid charset = %v, want ErrUnsupportedCharset", err)
 	}
 }
+
+func TestStoreAttachmentsAggregateBudgetAndLongSuffixDeduplication(t *testing.T) {
+	app := laraveltest.New(t,
+		laravel.Options{Packages: []laravel.Package{laravelmailmime.New()}},
+		laraveltest.FakeDisk("local"),
+	)
+	ctx := app.Context()
+
+	// 1. Aggregate decoded-byte budget across batch attachment storage.
+	p := mailmime.NewParser(mailmime.WithMaxDecodedBytes(80))
+	msg, err := p.ParseString("MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nbody")
+	if err != nil {
+		t.Fatalf("ParseString: %v", err)
+	}
+	msg.AddAttachmentPart(bytes.Repeat([]byte("a"), 50), "application/octet-stream", mailmime.AttachmentOptions{Filename: "one.bin"})
+	msg.AddAttachmentPart(bytes.Repeat([]byte("b"), 50), "application/octet-stream", mailmime.AttachmentOptions{Filename: "two.bin"})
+
+	stored, err := laravelmailmime.StoreAttachments(ctx, msg, "msg-budget")
+	if !errors.Is(err, mailmime.ErrDecodedSizeLimit) {
+		t.Fatalf("StoreAttachments over aggregate budget err = %v, want ErrDecodedSizeLimit", err)
+	}
+	if len(stored) != 1 {
+		t.Fatalf("stored count = %d, want 1 before hitting aggregate budget", len(stored))
+	}
+
+	// 2. Duplicate 255-byte filenames stay <= 255 UTF-8 bytes after numeric suffixing.
+	longName := strings.Repeat("x", 251) + ".pdf"
+	msg2 := mailmime.NewMessage()
+	msg2.AddAttachmentPart([]byte("1"), "application/pdf", mailmime.AttachmentOptions{Filename: longName})
+	msg2.AddAttachmentPart([]byte("2"), "application/pdf", mailmime.AttachmentOptions{Filename: longName})
+
+	stored2, err := laravelmailmime.StoreAttachments(ctx, msg2, "msg-long")
+	if err != nil {
+		t.Fatalf("StoreAttachments long names: %v", err)
+	}
+	if len(stored2) != 2 {
+		t.Fatalf("len(stored2) = %d, want 2", len(stored2))
+	}
+	for i, s := range stored2 {
+		if len(s.SafeFilename) > 255 {
+			t.Fatalf("stored2[%d].SafeFilename len = %d, want <= 255", i, len(s.SafeFilename))
+		}
+	}
+	if stored2[0].SafeFilename == stored2[1].SafeFilename {
+		t.Fatalf("duplicate long filenames were not deduplicated: %q", stored2[0].SafeFilename)
+	}
+
+	// 3. Storing an attached multipart/* part exports the full serialized MIME entity.
+	nested := mailmime.NewMessage()
+	nested.SetTextPart("inner text", "utf-8")
+	nested.SetHTMLPart("<p>inner html</p>", "utf-8")
+	n, err := laravelmailmime.StorePart(ctx, nested.Part, "msg-nested/embedded.eml")
+	if err != nil {
+		t.Fatalf("StorePart multipart: %v", err)
+	}
+	if n == 0 {
+		t.Fatal("StorePart multipart wrote 0 bytes")
+	}
+	disk := storage.From(ctx).Disk("local")
+	got, err := disk.Get(ctx, "msg-nested/embedded.eml")
+	if err != nil {
+		t.Fatalf("disk.Get: %v", err)
+	}
+	if !bytes.Contains(got, []byte("inner text")) || !bytes.Contains(got, []byte("inner html")) {
+		t.Fatalf("stored multipart missing child content:\n%s", string(got))
+	}
+}

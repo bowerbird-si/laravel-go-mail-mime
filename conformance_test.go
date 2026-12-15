@@ -634,15 +634,31 @@ func assertMessageMatches(t *testing.T, id string, msg *mailmime.Message, exp ex
 	assertOptStr(t, id, "Subject", msg.Subject(), exp.Subject)
 	assertOptStr(t, id, "MessageID", msg.MessageID(), exp.MessageID)
 
-	if !isEdited {
-		gotHdrs := msg.RawHeaders()
-		if len(gotHdrs) != len(exp.RawHeaders) {
-			t.Errorf("[%s] len(RawHeaders) = %d, want %d", id, len(gotHdrs), len(exp.RawHeaders))
-		} else {
-			for i, rh := range gotHdrs {
-				if rh.Name != exp.RawHeaders[i][0] || rh.Value != exp.RawHeaders[i][1] {
-					t.Errorf("[%s] RawHeaders[%d] = (%q, %q), want (%q, %q)", id, i, rh.Name, rh.Value, exp.RawHeaders[i][0], exp.RawHeaders[i][1])
+	gotHdrs := msg.RawHeaders()
+	if len(gotHdrs) != len(exp.RawHeaders) {
+		t.Errorf("[%s] len(RawHeaders) = %d, want %d (got=%+v want=%+v)", id, len(gotHdrs), len(exp.RawHeaders), gotHdrs, exp.RawHeaders)
+	} else {
+		for i, rh := range gotHdrs {
+			wantName, wantVal := exp.RawHeaders[i][0], exp.RawHeaders[i][1]
+			if !isEdited {
+				if rh.Name != wantName || rh.Value != wantVal {
+					t.Errorf("[%s] RawHeaders[%d] = (%q, %q), want (%q, %q)", id, i, rh.Name, rh.Value, wantName, wantVal)
 				}
+				continue
+			}
+			// For edited messages, generated MIME boundaries are random, so compare
+			// header names verbatim and strip boundary="..." values when comparing Content-Type.
+			if !strings.EqualFold(rh.Name, wantName) {
+				t.Errorf("[%s] RawHeaders[%d].Name = %q, want %q", id, i, rh.Name, wantName)
+				continue
+			}
+			gotCmp, wantCmp := rh.Value, wantVal
+			if mailmime.NormalizeHeaderName(rh.Name) == "contenttype" {
+				gotCmp = normalizeRandomBoundary(gotCmp)
+				wantCmp = normalizeRandomBoundary(wantCmp)
+			}
+			if gotCmp != wantCmp {
+				t.Errorf("[%s] RawHeaders[%d] (%s) = %q, want %q", id, i, rh.Name, gotCmp, wantCmp)
 			}
 		}
 	}
@@ -796,7 +812,7 @@ func assertPartMatches(t *testing.T, id, kind string, idx int, p *mailmime.Part,
 			t.Errorf("[%s] %s[%d].Content() = %q, want %q", id, kind, idx, got, *exp.ContentUTF8)
 		}
 	}
-	if exp.BinaryBase64 != nil && p.HasContent() && !isEdited {
+	if exp.BinaryBase64 != nil && p.HasContent() {
 		wantBin, _ := base64.StdEncoding.DecodeString(*exp.BinaryBase64)
 		gotBin, err := p.BinaryContent()
 		if err != nil {
@@ -805,6 +821,24 @@ func assertPartMatches(t *testing.T, id, kind string, idx int, p *mailmime.Part,
 			t.Errorf("[%s] %s[%d].BinaryContent() = %q, want %q", id, kind, idx, string(gotBin), string(wantBin))
 		}
 	}
+}
+
+func normalizeRandomBoundary(ct string) string {
+	ph := mailmime.ParseHeaderAs("Content-Type", ct, mailmime.HeaderKindParameter).(*mailmime.ParameterHeader)
+	val := strings.ToLower(ph.Value())
+	if cs := ph.ValueFor("charset"); cs != "" {
+		val += "; charset=" + strings.ToLower(cs)
+	}
+	if ph.HasParameter("boundary") {
+		val += "; boundary=<generated>"
+	}
+	if proto := ph.ValueFor("protocol"); proto != "" {
+		val += "; protocol=" + strings.ToLower(proto)
+	}
+	if micalg := ph.ValueFor("micalg"); micalg != "" {
+		val += "; micalg=" + strings.ToLower(micalg)
+	}
+	return val
 }
 
 func assertOptStr(t *testing.T, id, field, got string, want *string) {

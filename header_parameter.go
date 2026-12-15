@@ -266,6 +266,14 @@ func scanParameterSegment(s string, pos *int, ctx *headerScanContext, comments *
 	hasEquals := false
 
 	for *pos < len(s) {
+		if ctx != nil && !ctx.consumeToken() {
+			rem := strings.TrimSpace(s[*pos:])
+			*pos = len(s)
+			if rem != "" {
+				namePieces = append(namePieces, headerPartPiece{value: rem, raw: rem})
+			}
+			break
+		}
 		ch := s[*pos]
 		if ch == ';' {
 			*pos++
@@ -273,23 +281,21 @@ func scanParameterSegment(s string, pos *int, ctx *headerScanContext, comments *
 		}
 		if ch == '=' {
 			// Ensure it is not an RFC 2047 encoded word "=?" in the value-only position.
-			if *pos+1 < len(s) && s[*pos+1] == '?' {
-				if loc := reMimeWordFind.FindStringIndex(s[*pos:]); loc != nil && loc[0] == 0 {
-					raw := s[*pos : *pos+loc[1]]
-					tok := decodeMimeToken(raw)
-					if tok.err != nil && ctx != nil && ctx.errs != nil {
-						ctx.errs.addError("Header::"+ctx.headerName, tok.err.Error(), LevelError, tok.err)
-					}
-					namePieces = append(namePieces, headerPartPiece{
-						value:                 tok.value,
-						raw:                   raw,
-						isMime:                true,
-						canIgnoreSpacesBefore: true,
-						canIgnoreSpacesAfter:  true,
-					})
-					*pos += loc[1]
-					continue
+			if end, ok := matchMimeWordAt(s, *pos); ok {
+				raw := s[*pos:end]
+				tok := decodeMimeToken(raw)
+				if tok.err != nil && ctx != nil && ctx.errs != nil {
+					ctx.errs.addError("Header::"+ctx.headerName, tok.err.Error(), LevelError, tok.err)
 				}
+				namePieces = append(namePieces, headerPartPiece{
+					value:                 tok.value,
+					raw:                   raw,
+					isMime:                true,
+					canIgnoreSpacesBefore: true,
+					canIgnoreSpacesAfter:  true,
+				})
+				*pos = end
+				continue
 			}
 			*pos++
 			hasEquals = true
@@ -308,9 +314,14 @@ func scanParameterSegment(s string, pos *int, ctx *headerScanContext, comments *
 			*pos = next
 			continue
 		}
-		if ch == '\\' && *pos+1 < len(s) {
-			namePieces = append(namePieces, headerPartPiece{value: string(s[*pos+1]), raw: s[*pos : *pos+2]})
-			*pos += 2
+		if ch == '\\' {
+			if *pos+1 < len(s) {
+				namePieces = append(namePieces, headerPartPiece{value: string(s[*pos+1]), raw: s[*pos : *pos+2]})
+				*pos += 2
+			} else {
+				namePieces = append(namePieces, headerPartPiece{value: `\`, raw: `\`})
+				*pos++
+			}
 			continue
 		}
 		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
@@ -334,6 +345,9 @@ func scanParameterSegment(s string, pos *int, ctx *headerScanContext, comments *
 				c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 				break
 			}
+			*pos++
+		}
+		if *pos == start {
 			*pos++
 		}
 		rawTok := s[start:*pos]
@@ -362,6 +376,14 @@ func scanParameterSegment(s string, pos *int, ctx *headerScanContext, comments *
 
 	var valPieces []headerPartPiece
 	for *pos < len(s) {
+		if ctx != nil && !ctx.consumeToken() {
+			rem := strings.TrimSpace(s[*pos:])
+			*pos = len(s)
+			if rem != "" {
+				valPieces = append(valPieces, headerPartPiece{value: rem, raw: rem})
+			}
+			break
+		}
 		ch := s[*pos]
 		if ch == ';' {
 			*pos++
@@ -380,9 +402,9 @@ func scanParameterSegment(s string, pos *int, ctx *headerScanContext, comments *
 			*pos = next
 			continue
 		}
-		if decodeMimeInVal && ch == '=' && *pos+1 < len(s) && s[*pos+1] == '?' {
-			if loc := reMimeWordFind.FindStringIndex(s[*pos:]); loc != nil && loc[0] == 0 {
-				raw := s[*pos : *pos+loc[1]]
+		if decodeMimeInVal {
+			if end, ok := matchMimeWordAt(s, *pos); ok {
+				raw := s[*pos:end]
 				tok := decodeMimeToken(raw)
 				if tok.err != nil && ctx != nil && ctx.errs != nil {
 					ctx.errs.addError("Header::"+ctx.headerName, tok.err.Error(), LevelError, tok.err)
@@ -394,13 +416,18 @@ func scanParameterSegment(s string, pos *int, ctx *headerScanContext, comments *
 					canIgnoreSpacesBefore: true,
 					canIgnoreSpacesAfter:  true,
 				})
-				*pos += loc[1]
+				*pos = end
 				continue
 			}
 		}
-		if ch == '\\' && *pos+1 < len(s) {
-			valPieces = append(valPieces, headerPartPiece{value: string(s[*pos+1]), raw: s[*pos : *pos+2]})
-			*pos += 2
+		if ch == '\\' {
+			if *pos+1 < len(s) {
+				valPieces = append(valPieces, headerPartPiece{value: string(s[*pos+1]), raw: s[*pos : *pos+2]})
+				*pos += 2
+			} else {
+				valPieces = append(valPieces, headerPartPiece{value: `\`, raw: `\`})
+				*pos++
+			}
 			continue
 		}
 		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
@@ -424,11 +451,14 @@ func scanParameterSegment(s string, pos *int, ctx *headerScanContext, comments *
 				c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 				break
 			}
-			if decodeMimeInVal && c == '=' && *pos > start && *pos+1 < len(s) && s[*pos+1] == '?' {
-				if loc := reMimeWordFind.FindStringIndex(s[*pos:]); loc != nil && loc[0] == 0 {
+			if decodeMimeInVal && c == '=' && *pos > start {
+				if _, ok := matchMimeWordAt(s, *pos); ok {
 					break
 				}
 			}
+			*pos++
+		}
+		if *pos == start {
 			*pos++
 		}
 		rawTok := s[start:*pos]
@@ -457,6 +487,8 @@ func assembleSplitParameter(pieces []rawParamPiece, errs *errorBag, headerName s
 
 	var b strings.Builder
 	var unencodedRun strings.Builder
+	var encodedRun strings.Builder
+	encodedCS := ""
 	flushUnencoded := func() {
 		if unencodedRun.Len() == 0 {
 			return
@@ -468,9 +500,22 @@ func assembleSplitParameter(pieces []rawParamPiece, errs *errorBag, headerName s
 		b.WriteString(dec)
 		unencodedRun.Reset()
 	}
+	flushEncoded := func() {
+		if encodedRun.Len() == 0 {
+			return
+		}
+		dec, err := decodeHeaderBytes(encodedRun.String(), encodedCS, encodedCS != "")
+		if err != nil && errs != nil {
+			errs.addError("Header::"+headerName, err.Error(), LevelError, err)
+		}
+		b.WriteString(strings.NewReplacer("\r", "", "\n", "").Replace(dec))
+		encodedRun.Reset()
+		encodedCS = ""
+	}
 
 	for _, p := range sorted {
 		if !p.encoded {
+			flushEncoded()
 			unencodedRun.WriteString(p.rawValue)
 			continue
 		}
@@ -479,8 +524,13 @@ func assembleSplitParameter(pieces []rawParamPiece, errs *errorBag, headerName s
 		if cs == "" {
 			cs = charset
 		}
-		b.WriteString(decodeRFC2231Value(p.rawValue, cs, errs, headerName))
+		if encodedRun.Len() > 0 && !strings.EqualFold(encodedCS, cs) {
+			flushEncoded()
+		}
+		encodedCS = cs
+		encodedRun.WriteString(rawURLDecodeForgiving(p.rawValue))
 	}
+	flushEncoded()
 	flushUnencoded()
 
 	return Parameter{
