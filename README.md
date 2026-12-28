@@ -9,7 +9,7 @@ Go port of [`zbateson/mail-mime-parser`](https://github.com/zbateson/mail-mime-p
 It aims to produce the same output as the PHP package on Laravel for Go, and is tested against fixtures
 that PHP itself generates.
 
-**Status:** alpha (`v0.1.0`).
+**Status:** alpha (`v0.3.0`).
 
 ## Quick start
 
@@ -82,7 +82,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-mail-mime/blob/main/d
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-mail-mime` | `go.laravel.com` v0.4.0 | v0.4.0 | v0.4.0 | 1.27 |
+| `github.com/bowerbird-si/laravel-go-mail-mime` | `go.laravel.com` v0.7.0 | v0.7.0 | v0.7.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->

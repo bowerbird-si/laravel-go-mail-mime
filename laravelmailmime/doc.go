@@ -1,4 +1,4 @@
-// Package laravelmailmime integrates [mailmime] with Laravel for Go v0.3.0.
+// Package laravelmailmime integrates [mailmime] with Laravel for Go v0.7.0.
 //
 // Register [Package] in [laravel.Options] to bind a configured [*mailmime.Parser]
 // to your application, parse incoming raw emails from HTTP request bodies,

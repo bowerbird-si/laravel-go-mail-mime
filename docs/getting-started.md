@@ -5,7 +5,7 @@ Install `laravel-go-mail-mime`, parse a raw email message with the framework-fre
 ## Prerequisites
 
 - Go 1.27 or newer
-- Laravel for Go `v0.3.0` (only when importing `laravelmailmime`)
+- Laravel for Go `v0.7.0` (only when importing `laravelmailmime`)
 
 ## Install
 
